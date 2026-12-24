@@ -117,7 +117,7 @@ Every number below comes from a test in `tests/` or `bench/`, and its full log i
 | what | result | test, log |
 |---|---|---|
 | exact bytes, 1 KB, 1 MB and 100 MB each way between two machines | Tally == tap sysfs counters, bytes and packets, every run | `tests/tally-test`, `tally-test-20261224-0551.txt` |
-| received is what the guest takes, healthy guest, 20 MB | received == tap tx == offered: 20 024 190 B | `tests/delivery-test`, `delivery-test-20261224-0900.txt` |
+| received is what the guest takes, healthy guest, 20 MB | received == tap tx == offered: 20 022 712 B | `tests/delivery-test`, `delivery-test-20261224-0900.txt` |
 | received, guest whose VMM is stopped, 40 pings | offered +3 920 B, received +0 (== tap tx), 3 920 B shown as not delivered; equal again after SIGCONT | same |
 | totals through a tallyd restart and two detach/attach cycles | sent 300 351 430 B == sysfs rx; received 55 950 B == sysfs tx | `tests/restart-test`, `restart-test-20261224-0905-after-fix.txt` |
 | invoice, scripted run with 45 s asleep | billed µs == cluster running interval (18 347 282 µs); bytes == sysfs | `tests/invoice-test`, `invoice-test-20261224-0840.txt` |
