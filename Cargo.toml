@@ -1,0 +1,6 @@
+[workspace]
+members = ["tallyd"]
+resolver = "2"
+
+[profile.release]
+debug = false
