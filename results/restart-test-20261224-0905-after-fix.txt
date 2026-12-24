@@ -1,0 +1,8 @@
+restart tallyd (links stay pinned)
+stop and detach (links gone), traffic while detached, then start
+stop and detach a second time (the tap was already re-attached once), then start
+tallyd: attached to virtax-xe9b7471 (ifindex 16); before attach it had sent 44204453921 B and received 351859980 B
+tallyd: ifindex 17: 9941350 B sent, 44105955396 B offered and 44105955396 B received were counted before the links were lost
+tallyd: ifindex 16: 44154396387 B sent, 351852466 B offered and 351852466 B received were counted before the links were lost
+cm-a over the test: tally sent 300351430 B, sysfs rx 300351430 B; tally recv 55950 B, sysfs tx 55950 B
+RESULT: PASS (equal through a restart and two detach/attach cycles)

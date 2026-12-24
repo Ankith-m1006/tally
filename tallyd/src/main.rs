@@ -38,6 +38,8 @@ const PIN_DIR: &str = "/sys/fs/bpf/tally";
 const RUN_DIR: &str = "/run/tally";
 const HELD: &str = "/var/lib/virtax/worker/held.json";
 const TAP_PREFIX: &str = "virtax-x";
+/// `tally reset` leaves a request here; the daemon carries it out at its next tick.
+const RESET_REQ: &str = "/run/tally/reset.json";
 
 static BPF_OBJ: &[u8] = aya::include_bytes_aligned!(concat!(env!("OUT_DIR"), "/tally.bpf.o"));
 
@@ -69,7 +71,10 @@ fn main() -> Result<()> {
         }
         "detach" => detach(),
         "invoice" => invoice_cmd(),
-        _ => bail!("usage: tallyd [run|attach|once|status|detach|invoice [--from T] [--to T] [--machine ID|NAME] [--json]]"),
+        "reset" => reset_cmd(),
+        _ => bail!(
+            "usage: tallyd [run|attach|once|status|detach|invoice [--from T] [--to T] [--machine ID|NAME] [--json]|reset --all --reason TEXT]"
+        ),
     }
 }
 
@@ -328,46 +333,119 @@ fn link_watch() -> Result<i32> {
 }
 
 /// Wait up to `ms` for link events; true if any arrived (the socket is drained).
-fn wait_links(fd: i32, ms: i32) -> bool {
+/// A link deletion carries the device's final counters (IFLA_STATS64): the tx
+/// ones of a deleted tap go into `final_tx`, so the last bytes the guest read
+/// before its tap went away are counted exactly.
+fn wait_links(fd: i32, ms: i32, final_tx: &mut BTreeMap<u32, Counts>) -> bool {
     let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
     let n = unsafe { libc::poll(&mut pfd, 1, ms) };
     if n <= 0 {
         return false;
     }
-    let mut buf = [0u8; 16384];
-    while unsafe { libc::recv(fd, buf.as_mut_ptr() as *mut _, buf.len(), 0) } > 0 {}
+    let mut buf = vec![0u8; 65536];
+    loop {
+        let got = unsafe { libc::recv(fd, buf.as_mut_ptr() as *mut _, buf.len(), 0) };
+        if got <= 0 {
+            break;
+        }
+        for (idx, c) in dellink_tx(&buf[..got as usize]) {
+            eprintln!("tallyd: link {idx} deleted; its tx counters were {} B, {} packets", c.bytes, c.packets);
+            final_tx.insert(idx, c);
+        }
+    }
     true
+}
+
+/// (ifindex, tx counters) of every RTM_DELLINK message in one netlink datagram.
+fn dellink_tx(b: &[u8]) -> Vec<(u32, Counts)> {
+    const RTM_DELLINK: u16 = 17;
+    const IFLA_STATS64: u16 = 23;
+    let u16_at = |o: usize| u16::from_ne_bytes([b[o], b[o + 1]]);
+    let u32_at = |o: usize| u32::from_ne_bytes(b[o..o + 4].try_into().unwrap());
+    let u64_at = |o: usize| u64::from_ne_bytes(b[o..o + 8].try_into().unwrap());
+    let mut out = Vec::new();
+    let mut off = 0;
+    while off + 16 <= b.len() {
+        let len = u32_at(off) as usize;
+        if len < 16 || off + len > b.len() {
+            break;
+        }
+        if u16_at(off + 4) == RTM_DELLINK && len >= 32 {
+            let idx = u32_at(off + 16 + 4);
+            let mut a = off + 32;
+            while a + 4 <= off + len {
+                let alen = u16_at(a) as usize;
+                if alen < 4 || a + alen > off + len {
+                    break;
+                }
+                // rtnl_link_stats64: rx_packets, tx_packets, rx_bytes, tx_bytes, ...
+                if u16_at(a + 2) & 0x3fff == IFLA_STATS64 && alen >= 4 + 32 {
+                    out.push((idx, Counts { packets: u64_at(a + 4 + 8), bytes: u64_at(a + 4 + 24) }));
+                }
+                a += (alen + 3) & !3;
+            }
+        }
+        off += (len + 3) & !3;
+    }
+    out
 }
 
 // ---------------------------------------------------------------- per-machine state
 
 /// Network totals of one machine over all the taps it has had.
+///
+/// - sent (`sb`/`sp`): frames the guest wrote into its tap: TCX ingress, which
+///   equals the tap's rx counters.
+/// - offered (`ob`/`op`): frames the host handed to the tap for the guest: TCX
+///   egress. Counted when they enter the tap's queue.
+/// - received (`rb`/`rp`): frames the guest actually took off the tap: the tap's
+///   tx counters, which the kernel bumps in tun_put_user as the VMM reads each
+///   one. This is what is billed. Offered minus received is what was dropped or
+///   left in the queue: a hung guest takes nothing.
 #[derive(Clone, Copy, Default, Debug)]
 struct Net {
     sb: u64,
     sp: u64,
     rb: u64,
     rp: u64,
+    ob: u64,
+    op: u64,
 }
 
 impl Net {
-    fn add(&mut self, s: Counts, r: Counts) {
+    /// Add sent and offered counts (the two BPF counters).
+    fn add(&mut self, s: Counts, offered: Counts) {
         self.sb += s.bytes;
         self.sp += s.packets;
+        self.ob += offered.bytes;
+        self.op += offered.packets;
+    }
+    fn with(self, s: Counts, offered: Counts) -> Net {
+        let mut n = self;
+        n.add(s, offered);
+        n
+    }
+    /// Add received (delivered) counts.
+    fn deliver(&mut self, r: Counts) {
         self.rb += r.bytes;
         self.rp += r.packets;
     }
-    fn with(self, s: Counts, r: Counts) -> Net {
-        let mut n = self;
-        n.add(s, r);
-        n
-    }
     fn plus(self, o: Net) -> Net {
-        Net { sb: self.sb + o.sb, sp: self.sp + o.sp, rb: self.rb + o.rb, rp: self.rp + o.rp }
+        Net { sb: self.sb + o.sb, sp: self.sp + o.sp, rb: self.rb + o.rb, rp: self.rp + o.rp, ob: self.ob + o.ob, op: self.op + o.op }
     }
+    /// Field by field, never below zero.
+    fn minus(self, o: Net) -> Net {
+        let d = |a: u64, b: u64| a.saturating_sub(b);
+        Net { sb: d(self.sb, o.sb), sp: d(self.sp, o.sp), rb: d(self.rb, o.rb), rp: d(self.rp, o.rp), ob: d(self.ob, o.ob), op: d(self.op, o.op) }
+    }
+    /// Bytes in both directions, for the idle detector (offered: what the host tried).
     fn total_bytes(&self) -> u64 {
-        self.sb + self.rb
+        self.sb + self.ob
     }
+}
+
+fn sub_counts(a: Counts, b: Counts) -> Counts {
+    Counts { bytes: a.bytes.saturating_sub(b.bytes), packets: a.packets.saturating_sub(b.packets) }
 }
 
 #[derive(Default, Debug)]
@@ -392,6 +470,16 @@ struct Meter {
     live_seed: Net,
     /// The live tap's name (with live_ifindex, to know the same tap again).
     live_tap: String,
+    /// The part of the live tap's tx counters already counted elsewhere (before
+    /// a re-attach): received on this tap = tx counters minus this.
+    live_tx_base: Counts,
+    /// Sent and offered on the live tap that were counted in earlier attaches
+    /// to it (already in net_done). With live_net, all Tally has counted on it.
+    live_base: Net,
+    /// Totals at the last `tally reset`: what is shown and billed is the total
+    /// minus these.
+    zero_net: Net,
+    zero_cpu: cpu::Cpu,
 }
 
 fn state_path(cfg: &config::Config) -> String {
@@ -399,11 +487,24 @@ fn state_path(cfg: &config::Config) -> String {
 }
 
 fn net_json(n: Net) -> Value {
-    json!([n.sb, n.sp, n.rb, n.rp])
+    json!([n.sb, n.sp, n.rb, n.rp, n.ob, n.op])
 }
 fn net_from(v: &Value) -> Net {
     let g = |i: usize| v.get(i).and_then(|x| x.as_u64()).unwrap_or(0);
-    Net { sb: g(0), sp: g(1), rb: g(2), rp: g(3) }
+    let mut n = Net { sb: g(0), sp: g(1), rb: g(2), rp: g(3), ob: g(4), op: g(5) };
+    if v.as_array().is_some_and(|a| a.len() < 6) {
+        // Saved before milestone 4, when the received count was the TCX egress one.
+        n.ob = n.rb;
+        n.op = n.rp;
+    }
+    n
+}
+fn counts_json(c: Counts) -> Value {
+    json!([c.bytes, c.packets])
+}
+fn counts_from(v: &Value) -> Counts {
+    let g = |i: usize| v.get(i).and_then(|x| x.as_u64()).unwrap_or(0);
+    Counts { bytes: g(0), packets: g(1) }
 }
 fn cpu_json(c: cpu::Cpu) -> Value {
     json!([c.vmm_us, c.vcpu_us, c.vcpu_sched_us])
@@ -422,6 +523,8 @@ fn save_meters(cfg: &config::Config, meters: &BTreeMap<String, Meter>) -> Result
                 "net_done": net_json(m.net_done), "cpu_done": cpu_json(m.cpu_done),
                 "live_ifindex": m.live_ifindex, "live_tap": m.live_tap, "live_net": net_json(m.live_net), "live_seed": net_json(m.live_seed),
                 "live_pid": m.live_pid, "live_cpu": cpu_json(m.live_cpu),
+                "live_tx_base": counts_json(m.live_tx_base), "live_base": net_json(m.live_base),
+                "zero_net": net_json(m.zero_net), "zero_cpu": cpu_json(m.zero_cpu),
             }),
         );
     }
@@ -462,7 +565,13 @@ fn load_meters(cfg: &config::Config) -> (BTreeMap<String, Meter>, BTreeMap<u32, 
         if id.starts_with('_') {
             continue;
         }
-        let mut m = Meter { net_done: net_from(&v["net_done"]), cpu_done: cpu_from(&v["cpu_done"]), ..Default::default() };
+        let mut m = Meter {
+            net_done: net_from(&v["net_done"]),
+            cpu_done: cpu_from(&v["cpu_done"]),
+            zero_net: net_from(&v["zero_net"]),
+            zero_cpu: cpu_from(&v["zero_cpu"]),
+            ..Default::default()
+        };
         let live_if = v["live_ifindex"].as_u64().map(|x| x as u32);
         let live_net = net_from(&v["live_net"]);
         match live_if {
@@ -470,13 +579,24 @@ fn load_meters(cfg: &config::Config) -> (BTreeMap<String, Meter>, BTreeMap<u32, 
                 m.live_ifindex = Some(i);
                 m.live_tap = v["live_tap"].as_str().unwrap_or("").to_string();
                 m.live_seed = net_from(&v["live_seed"]);
+                m.live_tx_base = counts_from(&v["live_tx_base"]);
+                m.live_base = net_from(&v["live_base"]);
+                m.live_net = live_net;
             }
             _ => {
                 m.net_done = m.net_done.plus(live_net);
                 let tap = v["live_tap"].as_str().unwrap_or("");
                 if let Some(i) = live_if {
                     if same_instance && !tap.is_empty() && now_taps.get(tap) == Some(&i) {
-                        prior.insert(i, live_net);
+                        // Everything counted on this tap, over every attach to it:
+                        // sent and offered from all attaches, received up to the
+                        // last tx reading.
+                        let base = net_from(&v["live_base"]);
+                        let txb = counts_from(&v["live_tx_base"]);
+                        let mut all = live_net.plus(base);
+                        all.rb = live_net.rb + txb.bytes;
+                        all.rp = live_net.rp + txb.packets;
+                        prior.insert(i, all);
                     }
                 }
             }
@@ -535,6 +655,17 @@ fn run() -> Result<()> {
     let mut mismatch: BTreeMap<String, u32> = BTreeMap::new();
     let mut tap_owner: BTreeMap<u32, String> = BTreeMap::new();
     let mut seeds: BTreeMap<u32, Seed> = BTreeMap::new();
+    // Per live tap: (base, last tx reading); received = last - base.
+    let mut tx_track: BTreeMap<u32, (Counts, Counts)> = BTreeMap::new();
+    for m in meters.values() {
+        if let Some(i) = m.live_ifindex {
+            tx_track.insert(i, (m.live_tx_base, Counts { bytes: m.live_tx_base.bytes + m.live_net.rb, packets: m.live_tx_base.packets + m.live_net.rp }));
+        }
+    }
+    // Per re-attached tap: sent and offered counted on it before (see Meter::live_base).
+    let mut bases: BTreeMap<u32, Net> = BTreeMap::new();
+    // Tx counters of taps at deletion, from RTM_DELLINK (IFLA_STATS64).
+    let mut final_tx: BTreeMap<u32, Counts> = BTreeMap::new();
     let mut last_list = Instant::now() - Duration::from_secs(60);
     let mut dirty_taps = true;
     let tick = Duration::from_secs(1);
@@ -546,7 +677,7 @@ fn run() -> Result<()> {
 
     loop {
         let left = next.saturating_duration_since(Instant::now()).as_millis() as i32;
-        if wait_links(nl, left) {
+        if wait_links(nl, left, &mut final_tx) {
             dirty_taps = true;
         }
 
@@ -559,24 +690,52 @@ fn run() -> Result<()> {
                     let owners = if new.is_empty() { BTreeMap::new() } else { machines_by_tap() };
                     let idx_tap: BTreeMap<u32, String> = taps().into_iter().map(|(t, i)| (i, t)).collect();
                     for mut s in new {
+                        let mut base = Counts::default();
                         if let Some(p) = prior.remove(&s.ifindex) {
                             eprintln!(
-                                "tallyd: ifindex {}: {} B sent and {} B received were counted before the links were lost",
-                                s.ifindex, p.sb, p.rb
+                                "tallyd: ifindex {}: {} B sent, {} B offered and {} B received were counted before the links were lost",
+                                s.ifindex, p.sb, p.ob, p.rb
                             );
-                            s.sent = Counts { bytes: s.sent.bytes.saturating_sub(p.sb), packets: s.sent.packets.saturating_sub(p.sp) };
-                            s.recv = Counts { bytes: s.recv.bytes.saturating_sub(p.rb), packets: s.recv.packets.saturating_sub(p.rp) };
+                            s.sent = sub_counts(s.sent, Counts { bytes: p.sb, packets: p.sp });
+                            s.recv = sub_counts(s.recv, Counts { bytes: p.ob, packets: p.op });
+                            base = Counts { bytes: p.rb, packets: p.rp };
+                            bases.insert(s.ifindex, Net { sb: p.sb, sp: p.sp, ob: p.ob, op: p.op, ..Default::default() });
                         }
+                        tx_track.insert(s.ifindex, (base, base));
                         if let Some(id) = idx_tap.get(&s.ifindex).and_then(|t| owners.get(t)) {
                             tap_owner.insert(s.ifindex, id.clone());
                         }
                         seeds.insert(s.ifindex, s);
                     }
+                    // The tap can leave sysfs a moment before its RTM_DELLINK (with its
+                    // final counters) is read: wait for it, up to half a second.
+                    let deadline = Instant::now() + Duration::from_millis(500);
+                    while gone.iter().any(|g| !final_tx.contains_key(&g.ifindex)) && Instant::now() < deadline {
+                        let ms = deadline.saturating_duration_since(Instant::now()).as_millis() as i32;
+                        wait_links(nl, ms.max(1), &mut final_tx);
+                    }
                     for g in gone {
                         let seed = seeds.remove(&g.ifindex);
+                        // Received on the tap: its tx counters at deletion (from the
+                        // netlink message), else the last reading, minus its base.
+                        let track = tx_track.remove(&g.ifindex);
+                        let fin = final_tx.remove(&g.ifindex);
+                        let delivered = match (track, fin) {
+                            (Some((base, _)), Some(f)) => sub_counts(f, base),
+                            (Some((base, last)), None) => sub_counts(last, base),
+                            (None, Some(f)) => f,
+                            (None, None) => Counts::default(),
+                        };
                         if let Some(id) = tap_owner.remove(&g.ifindex) {
+                            eprintln!(
+                                "tallyd: ifindex {}: received {} B ({})",
+                                g.ifindex,
+                                delivered.bytes,
+                                if fin.is_some() { "tx counters at deletion" } else { "last tx reading" }
+                            );
                             let m = meters.entry(id).or_default();
                             m.net_done.add(g.sent, g.recv);
+                            m.net_done.deliver(delivered);
                             match seed {
                                 Some(s) => m.net_done.add(s.sent, s.recv),
                                 // Seed from before a tallyd restart, kept in the meter.
@@ -623,7 +782,7 @@ fn run() -> Result<()> {
                 Ok(_) => eprintln!("tallyd: {id} hibernated"),
                 Err(e) => {
                     eprintln!("tallyd: hibernate {id}: {e:#}");
-                    let _ = ledger.action(&id, "hibernate-failed", &format!("{e:#}"));
+                    let _ = ledger.action(&id, "hibernate_refused", &format!("{e:#}"));
                     if let Some(m) = meters.get_mut(&id) {
                         m.hibernate_asked = false;
                         m.hib_failures = m.hib_failures.saturating_add(1);
@@ -633,6 +792,29 @@ fn run() -> Result<()> {
                     }
                 }
             }
+        }
+
+        // `tally reset --all`: start the books again from this moment.
+        if let Ok(req) = fs::read_to_string(RESET_REQ) {
+            let reason = serde_json::from_str::<Value>(&req).ok().and_then(|v| v["reason"].as_str().map(str::to_string)).unwrap_or_default();
+            for m in meters.values_mut() {
+                m.zero_net = m.net_done.plus(m.live_net);
+                let mut c = m.cpu_done;
+                c += m.live_cpu;
+                m.zero_cpu = c;
+                m.samples.clear();
+            }
+            hist.lock().unwrap().clear();
+            let usage = format!("{}/usage.jsonl", cfg.state_dir);
+            if Path::new(&usage).exists() {
+                let _ = fs::rename(&usage, format!("{}/usage-before-reset-{}.jsonl", cfg.state_dir, ledger::now() as u64));
+            }
+            match ledger.action("*", "reset", &reason) {
+                Ok(()) => eprintln!("tallyd: reset: every meter starts from zero now ({reason})"),
+                Err(e) => eprintln!("tallyd: reset: ledger: {e:#}"),
+            }
+            let _ = save_meters(&cfg, &meters);
+            let _ = fs::remove_file(RESET_REQ);
         }
 
         // Machine list every 5 s: names, labels, and a phase check of the ledger.
@@ -683,6 +865,7 @@ fn run() -> Result<()> {
                 }
                 m.live_ifindex = Some(idx);
                 m.live_seed = seeds.get(&idx).map(|s| Net::default().with(s.sent, s.recv)).unwrap_or_default();
+                m.live_base = bases.remove(&idx).unwrap_or_default();
                 m.awake_since = Some(Instant::now());
                 m.samples.clear();
             }
@@ -690,10 +873,18 @@ fn run() -> Result<()> {
             if m.live_tap != tap {
                 m.live_tap = tap.clone();
             }
+            let t = tx_track.entry(idx).or_insert((Counts::default(), Counts::default()));
+            m.live_tx_base = t.0;
+            if let Some(tx) = sysfs(&tap, "tx") {
+                t.1 = tx;
+            }
+            let delivered = sub_counts(t.1, t.0);
             if let (Ok(s), Ok(r)) = (&sent, &recv) {
                 let (cs, cr) = (sum(s, idx), sum(r, idx));
                 m.live_net = m.live_seed.with(cs, cr);
             }
+            m.live_net.rb = delivered.bytes;
+            m.live_net.rp = delivered.packets;
             let pid = vmms.get(&tap).copied();
             if m.live_pid != pid {
                 if m.live_pid.is_some() {
@@ -736,9 +927,10 @@ fn run() -> Result<()> {
         let ids: BTreeSet<String> = machines.keys().cloned().chain(rows_tap.keys().cloned()).collect();
         for id in ids {
             let m = meters.entry(id.clone()).or_default();
-            let net = m.net_done.plus(m.live_net);
+            let net = m.net_done.plus(m.live_net).minus(m.zero_net);
             let mut cpu = m.cpu_done;
             cpu += m.live_cpu;
+            let cpu = cpu.minus(m.zero_cpu);
             let info = machines.get(&id);
             let phase = info.map(|i| i.phase.clone()).or_else(|| ledger.last_phase(&id).map(str::to_string)).unwrap_or_default();
             let opted = match (&sel, info) {
@@ -777,15 +969,19 @@ fn run() -> Result<()> {
                 "machine_id": id, "name": info.map(|i| i.name.clone()), "phase": phase,
                 "tap": tap, "ifindex": idx, "vmm_pid": pid,
                 "sent_bytes": net.sb, "sent_packets": net.sp, "recv_bytes": net.rb, "recv_packets": net.rp,
+                "offered_bytes": net.ob, "offered_packets": net.op,
+                "undelivered_bytes": net.ob.saturating_sub(net.rb), "undelivered_packets": net.op.saturating_sub(net.rp),
+                "stuck": m.hib_failures > 0,
                 "cpu_vmm_us": cpu.vmm_us, "cpu_vcpu_us": cpu.vcpu_us, "cpu_vcpu_sched_us": cpu.vcpu_sched_us,
                 "running_secs": (ledger.running_secs(&id, now_t) * 1000.0).round() / 1000.0,
                 "idle_secs": (idle_secs * 10.0).round() / 10.0,
                 "sleep_opt_in": opted,
                 "vcpus": info.map(|i| i.cpus), "memory_bytes": info.map(|i| i.memory),
-                "tap_sent_bytes": m.live_net.sb, "tap_recv_bytes": m.live_net.rb,
+                "tap_sent_bytes": m.live_net.sb, "tap_recv_bytes": m.live_net.rb, "tap_offered_bytes": m.live_net.ob,
             }));
         }
-        let stats = json!({ "time": now_t, "machines": rows });
+        let since = ledger.reset_us.map(|r| ledger::rfc3339(r as f64 / 1e6));
+        let stats = json!({ "time": now_t, "since": since, "machines": rows });
         let line = stats.to_string();
         println!("{line}");
         {
@@ -848,6 +1044,46 @@ fn invoice_cmd() -> Result<()> {
     Ok(())
 }
 
+/// `tally reset --all --reason TEXT`: every meter starts from zero now, and time
+/// before now is no longer billed. The daemon does it at its next tick and
+/// writes a `reset` line, with the reason, to the ledger. Nothing is deleted:
+/// the ledger keeps every line, and the old usage samples are kept in a file
+/// of their own.
+fn reset_cmd() -> Result<()> {
+    let args: Vec<String> = std::env::args().skip(2).collect();
+    let mut all = false;
+    let mut reason = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--all" => all = true,
+            "--reason" => {
+                reason = Some(args.get(i + 1).cloned().context("--reason needs a text")?);
+                i += 1;
+            }
+            a => bail!("unknown argument {a}"),
+        }
+        i += 1;
+    }
+    if !all {
+        bail!("tally reset only resets every meter at once: pass --all");
+    }
+    let reason = reason.filter(|r| !r.trim().is_empty()).context("say why: --reason TEXT (it goes into the ledger)")?;
+    let pid = fs::read_to_string(format!("{RUN_DIR}/tallyd.pid")).ok().and_then(|p| p.trim().parse::<u32>().ok());
+    if !pid.is_some_and(|p| fs::read_to_string(format!("/proc/{p}/comm")).is_ok_and(|c| c.trim() == "tallyd")) {
+        bail!("tallyd is not running; start it first (systemctl start tally)");
+    }
+    fs::write(RESET_REQ, json!({ "reason": reason }).to_string())?;
+    for _ in 0..100 {
+        if !Path::new(RESET_REQ).exists() {
+            println!("reset done: every meter starts from zero at {} ({reason})", ledger::rfc3339(ledger::now()));
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    bail!("tallyd did not pick up the reset in 10 s; the request is left in {RESET_REQ}")
+}
+
 /// When this Linux instance started (PID 1's start), in unix seconds. Under WSL
 /// the kernel outlives instance restarts, so the kernel's boot time is not it.
 fn instance_start() -> Option<f64> {
@@ -888,4 +1124,66 @@ fn detach() -> Result<()> {
     }
     eprintln!("tallyd: removed {n} pin(s) and {PIN_DIR}");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One RTM_DELLINK message: nlmsghdr, ifinfomsg, an IFLA_IFNAME and an IFLA_STATS64.
+    fn dellink(idx: u32, tx_packets: u64, tx_bytes: u64) -> Vec<u8> {
+        let mut attrs = Vec::new();
+        let name = b"virtax-x1\0";
+        attrs.extend(((4 + name.len()) as u16).to_ne_bytes());
+        attrs.extend(3u16.to_ne_bytes()); // IFLA_IFNAME
+        attrs.extend(name);
+        while attrs.len() % 4 != 0 {
+            attrs.push(0);
+        }
+        let mut stats = vec![0u64; 24];
+        stats[0] = 7; // rx_packets
+        stats[1] = tx_packets;
+        stats[2] = 999; // rx_bytes
+        stats[3] = tx_bytes;
+        attrs.extend(((4 + stats.len() * 8) as u16).to_ne_bytes());
+        attrs.extend(23u16.to_ne_bytes()); // IFLA_STATS64
+        for s in stats {
+            attrs.extend(s.to_ne_bytes());
+        }
+        let len = 16 + 16 + attrs.len();
+        let mut m = Vec::new();
+        m.extend((len as u32).to_ne_bytes());
+        m.extend(17u16.to_ne_bytes()); // RTM_DELLINK
+        m.extend([0u8; 10]); // flags, seq, pid
+        m.extend([0u8; 4]); // family, pad, type
+        m.extend(idx.to_ne_bytes());
+        m.extend([0u8; 8]); // flags, change
+        m.extend(attrs);
+        m
+    }
+
+    #[test]
+    fn reads_final_tx_counters_from_dellink() {
+        let mut b = dellink(83, 12, 7770);
+        b.extend(dellink(84, 1, 74));
+        let got = dellink_tx(&b);
+        assert_eq!(got.len(), 2);
+        assert_eq!((got[0].0, got[0].1.packets, got[0].1.bytes), (83, 12, 7770));
+        assert_eq!((got[1].0, got[1].1.bytes), (84, 74));
+        // a new-link message (16) is ignored
+        let mut n = dellink(85, 1, 1);
+        n[4] = 16;
+        assert!(dellink_tx(&n).is_empty());
+    }
+
+    #[test]
+    fn reset_zero_point_and_old_state() {
+        let total = Net { sb: 10, sp: 1, rb: 5, rp: 1, ob: 8, op: 2 };
+        let zero = Net { sb: 4, sp: 1, rb: 5, rp: 0, ob: 9, op: 1 };
+        let n = total.minus(zero);
+        assert_eq!((n.sb, n.rb, n.ob, n.op), (6, 0, 0, 1));
+        // a state file from before milestone 4: received was the offered count
+        let old = net_from(&json!([1, 2, 3, 4]));
+        assert_eq!((old.rb, old.ob, old.op), (3, 3, 4));
+    }
 }

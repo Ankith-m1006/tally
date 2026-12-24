@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # restart-test: Tally's per-machine totals stay equal to the tap's own counters
 # through a restart of tallyd (links kept) and through `tallyd detach` and a new
-# start (links gone, then made again on the same tap), with traffic before,
+# start (links gone, then made again on the same tap), twice, with traffic before,
 # between and after each. Uses the running machines cm-a -> cm-b and rr.
 set -u
 cd /home/ankit/virtax
@@ -26,8 +26,12 @@ echo "stop and detach (links gone), traffic while detached, then start"; systemc
 send
 systemctl start tally; sleep 4
 send
+echo "stop and detach a second time (the tap was already re-attached once), then start"; systemctl stop tally; tallyd detach 2>/dev/null
+send
+systemctl start tally; sleep 4
+send
 quiet; read t1s t1r <<<"$(tally_row)"; read s1s s1r <<<"$(sysfs)"
 journalctl -u tally -o cat --no-pager -n 30 | grep -E 'counted before|before attach' | tail -3
 ds=$((t1s - t0s)); dr=$((t1r - t0r)); xs=$((s1s - s0s)); xr=$((s1r - s0r))
 echo "cm-a over the test: tally sent $ds B, sysfs rx $xs B; tally recv $dr B, sysfs tx $xr B"
-if [ $ds = $xs ] && [ $dr = $xr ]; then echo "RESULT: PASS (equal through a restart and a detach/attach)"; else echo "RESULT: FAIL (diff $((ds - xs)) / $((dr - xr)))"; fi
+if [ $ds = $xs ] && [ $dr = $xr ]; then echo "RESULT: PASS (equal through a restart and two detach/attach cycles)"; else echo "RESULT: FAIL (diff $((ds - xs)) / $((dr - xr)))"; fi

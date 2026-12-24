@@ -6,7 +6,12 @@
 //! Line kinds:
 //!   {"ts","time","machine_id","from","to","at","source":"cluster"}   from the event stream
 //!   {"ts","time","machine_id","from","to","source":"observed"}       a phase tallyd saw that no event explained
-//!   {"ts","time","machine_id","action","reason","source":"tally"}    something tallyd did (hibernate)
+//!   {"ts","time","machine_id","action","reason","source":"tally"}    something tallyd did (hibernate,
+//!                                                                  hibernate_refused, reset)
+//!
+//! A `reset` line (machine_id "*") starts the books again: time before it is
+//! not billed, and the meters count from zero at that moment. Nothing before
+//! it is removed.
 
 use anyhow::Result;
 use serde_json::{json, Value};
@@ -31,13 +36,15 @@ pub struct Ledger {
     pub last_at: Option<u64>,
     /// Phase changes per machine, in order.
     pub changes: BTreeMap<String, Vec<Change>>,
+    /// The latest reset, in unix µs: nothing before it is billed.
+    pub reset_us: Option<i64>,
 }
 
 impl Ledger {
     pub fn open(dir: &str) -> Result<Ledger> {
         fs::create_dir_all(dir)?;
         let path = format!("{dir}/ledger.jsonl");
-        let mut l = Ledger { path, last_at: None, changes: BTreeMap::new() };
+        let mut l = Ledger { path, last_at: None, changes: BTreeMap::new(), reset_us: None };
         if let Ok(f) = fs::File::open(&l.path) {
             for line in BufReader::new(f).lines().map_while(Result::ok) {
                 if let Ok(v) = serde_json::from_str::<Value>(&line) {
@@ -51,6 +58,11 @@ impl Ledger {
     fn absorb(&mut self, v: &Value) {
         if let Some(a) = v.get("at").and_then(|a| a.as_u64()) {
             self.last_at = Some(self.last_at.map_or(a, |b| b.max(a)));
+        }
+        if v.get("action").and_then(|a| a.as_str()) == Some("reset") {
+            if let Some(us) = v.get("time").and_then(|t| t.as_str()).and_then(parse_rfc3339_us) {
+                self.reset_us = Some(self.reset_us.map_or(us, |r| r.max(us)));
+            }
         }
         let (Some(m), Some(to), Some(ts)) =
             (v.get("machine_id").and_then(|x| x.as_str()), v.get("to").and_then(|x| x.as_str()), v.get("ts").and_then(|x| x.as_f64()))
@@ -107,14 +119,16 @@ impl Ledger {
     /// Seconds spent in `running`, up to `at`.
     pub fn running_secs(&self, machine: &str, at: f64) -> f64 {
         let Some(list) = self.changes.get(machine) else { return 0.0 };
+        let floor = self.reset_us.map_or(f64::MIN, |r| r as f64 / 1e6);
         let mut total = 0.0;
         for (i, c) in list.iter().enumerate() {
             if c.to != "running" {
                 continue;
             }
+            let start = c.ts.max(floor);
             let end = list.get(i + 1).map_or(at, |n| n.ts).min(at);
-            if end > c.ts {
-                total += end - c.ts;
+            if end > start {
+                total += end - start;
             }
         }
         total
@@ -124,6 +138,7 @@ impl Ledger {
     /// (unix µs). Phase change times are taken to the µs, so sums are exact
     /// integers. Time before the machine's first ledger line is not counted.
     pub fn phase_us(&self, machine: &str, from_us: i64, to_us: i64) -> BTreeMap<String, i64> {
+        let from_us = from_us.max(self.reset_us.unwrap_or(i64::MIN));
         let mut out = BTreeMap::new();
         let Some(list) = self.changes.get(machine) else { return out };
         for (i, c) in list.iter().enumerate() {
@@ -216,7 +231,7 @@ mod tests {
     }
     #[test]
     fn running_only_counts() {
-        let mut l = Ledger { path: String::new(), last_at: None, changes: BTreeMap::new() };
+        let mut l = Ledger { path: String::new(), last_at: None, changes: BTreeMap::new(), reset_us: None };
         for (ts, to) in [(100.0, "running"), (160.0, "hibernated"), (200.0, "running"), (230.0, "stopped")] {
             l.changes.entry("m".into()).or_default().push(Change { ts, us: to_us_int(ts), to: to.into() });
         }
@@ -226,5 +241,9 @@ mod tests {
         assert_eq!(p["running"], 40_000_000);
         assert_eq!(p["hibernated"], 40_000_000);
         assert_eq!(p["stopped"], 770_000_000);
+        // a reset at 210 s: only 210..230 s of running is left
+        l.reset_us = Some(210_000_000);
+        assert_eq!(l.running_secs("m", 1000.0), 20.0);
+        assert_eq!(l.phase_us("m", 0, 1_000_000_000)["running"], 20_000_000);
     }
 }

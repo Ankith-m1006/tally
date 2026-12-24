@@ -29,8 +29,12 @@ echo "web: opt in"; ./vx machine update $(id_of machine web) --label tally.sleep
 echo "web2: nginx, 128M, host with --wakes"
 mk web2 docker.io/library/nginx:alpine 128M
 W2=$(id_of machine web2); ./vx machine update $W2 --label tally.sleep=yes >/dev/null
-if ! ./vx host list --json | grep -q web2.172-22-61-39.sslip.io; then
+H2=$(./vx host list --json | python3 -I -c "import sys,json;h=[h for h in json.load(sys.stdin)['hosts'] if h['hostname']=='web2.172-22-61-39.sslip.io'];print(h[0]['id']+' '+(h[0].get('to') or {}).get('machine','') if h else '')")
+if [ -z "$H2" ]; then
   ./vx host create web2.172-22-61-39.sslip.io --to $W2:80 --wakes >/dev/null
+elif [ "${H2#* }" != "$W2" ]; then
+  # The host outlived an earlier web2: send it to this one.
+  echo "web2 host: route to the new web2"; ./vx host route ${H2%% *} --to $W2:80 >/dev/null
 fi
 ./vx host wait web2.172-22-61-39.sslip.io >/dev/null 2>&1 || ./vx host wait $(id_of host web2.172-22-61-39.sslip.io) >/dev/null 2>&1
 

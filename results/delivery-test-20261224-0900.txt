@@ -1,0 +1,17 @@
+== 1. healthy guest: cm-b receives 20 MB from cm-a (tap virtax-x43d8af3)
+  PASS  received change == tap tx change: 20022712
+  PASS  offered change == received change: 20022712
+== 2. a guest that is not reading
+  del-c mch_5b1600edd1e56a352346 at 10.64.0.5, tap virtax-x2760745, VMM pid 31487
+round-trip min/avg/max = 0.845/1.252/2.037 ms
+--- 10.64.0.5 ping statistics ---
+40 packets transmitted, 0 packets received, 100% packet loss
+  while paused: offered +3920 B, received +0 B, shown as not delivered 3920 B
+  PASS  received == tap tx counter (paused): 336
+  PASS  offered > received while the guest reads nothing
+  PASS  not delivered is shown: 3920 B
+  after SIGCONT: offered 4256 B, received 4256 B, not delivered 0 B
+  PASS  received == tap tx counter (resumed): 4256
+  (frames still in the tap's queue are delivered when the VMM reads again; frames over the queue length are dropped)
+Removed its disks dsk_90fc2ce6ff71d38155d4.
+RESULT: ALL PASS

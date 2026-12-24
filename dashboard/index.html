@@ -36,6 +36,8 @@
   .dot { width: 12px; height: 12px; border-radius: 50%; background: var(--good); }
   .dot.stale { background: var(--critical); }
   main { display: grid; grid-template-columns: minmax(0, 1fr) 560px; gap: 22px; padding: 20px 40px 24px; }
+  @media (max-width: 1750px) { main { grid-template-columns: minmax(0, 1fr); } }
+  .card.wide { overflow-x: auto; }
   .card { background: var(--surface); border: 1px solid var(--ring); border-radius: 14px; padding: 18px 24px; }
   .card h2 { margin: 0 0 4px; font-size: 24px; font-weight: 650; }
   .card .hint { color: var(--ink-2); font-size: 17px; margin-bottom: 14px; }
@@ -60,6 +62,9 @@
   .b-moving .ic { animation: pulse 1s infinite alternate; }
   .b-down { color: #a61f20; background: #fdeaea; }
   .b-stopped { color: var(--ink-2); background: #f0f0f0; }
+  .b-stuck { color: #a61f20; background: #fdeaea; border-color: #dc3c3d; }
+  .b-stuck .ic { background: transparent; width: 0; height: 0; border-radius: 0; border-left: 6px solid transparent; border-right: 6px solid transparent; border-bottom: 11px solid currentColor; }
+  .undel { display: block; font-size: 13px; color: #a61f20; }
   @keyframes pulse { from { opacity: 1; } to { opacity: 0.25; } }
   .spark { position: relative; width: 280px; display: flex; align-items: center; gap: 10px; }
   .spark svg { display: block; overflow: visible; }
@@ -98,7 +103,7 @@
   <span class="live"><span class="dot" id="dot"></span><span id="clock" class="num">connecting…</span></span>
 </header>
 <main>
-  <section class="card">
+  <section class="card wide">
     <div style="display:flex;align-items:baseline;gap:18px">
       <h2>Machines</h2>
       <div class="legend">
@@ -172,8 +177,10 @@ function dur(s) {
   return `${Math.floor(s / 3600)} h ${String(Math.floor(s % 3600 / 60)).padStart(2, '0')} m`;
 }
 const hhmmss = (t) => new Date(t * 1000).toISOString().slice(11, 19);
-function badge(phase) {
-  const p = phase || 'unknown';
+function badge(phase, stuck) {
+  const p = phase || "unknown";
+  // A refused hibernate: the cluster still says so, but the machine did not move.
+  if (stuck) return `<span class="badge b-stuck" title="virtax refused to hibernate it; billing follows the cluster phase (${esc(p)})"><span class="ic"></span>stuck</span>`;
   if (p === 'running') return `<span class="badge b-running"><span class="ic"></span>running</span>`;
   if (p === 'hibernated') return `<span class="badge b-asleep"><span class="ic"></span>asleep</span>`;
   if (p === 'down') return `<span class="badge b-down"><span class="ic"></span>down</span>`;
@@ -245,11 +252,11 @@ async function live() {
       return `<tr>
         <td><div class="who"><span class="sw" style="background:${colorOf(m.machine_id)}"></span>
           <div><div class="name">${esc(m.name || '(no name)')}</div><div class="mid">${esc(m.machine_id)}</div></div></div></td>
-        <td>${badge(m.phase)}</td>
+        <td>${badge(m.phase, m.stuck)}</td>
         <td><div class="spark">${sparkSVG(m.machine_id, series[m.machine_id] || [], cur.time)}</div></td>
         <td class="r"><div class="cpu"><span class="num">${cpu.toFixed(1)} %</span><div class="meter"><i style="width:${Math.min(100, cpu)}%"></i></div></div></td>
         <td class="r num">${bytes(m.sent_bytes)}</td>
-        <td class="r num">${bytes(m.recv_bytes)}</td>
+        <td class="r num">${bytes(m.recv_bytes)}${m.undelivered_bytes > 0 ? `<span class="undel" title="offered to the guest but not taken off its tap: dropped or still queued (not billed)">+${bytes(m.undelivered_bytes)} not delivered</span>` : ""}</td>
         <td class="r num">${(m.cpu_vcpu_sched_us / 1e6).toFixed(2)} s</td>
         <td class="r num">${dur(m.running_secs)}</td>
       </tr>`;
@@ -263,8 +270,10 @@ async function live() {
 }
 
 function describe(e) {
+  if (e.machine_id === "*") return ["all machines", "meters reset to zero", e.reason || ""];
   const who = names[e.machine_id] || `removed ${e.machine_id.slice(0, 9)}…`;
   if (e.source === 'tally') {
+    if (e.action === "hibernate_refused") return [who, "hibernate refused: stuck", e.reason || ""];
     if (e.action === 'hibernate') return [who, 'put to sleep by Tally', `idle: ${e.reason}`];
     return [who, `Tally: ${e.action}`, e.reason || ''];
   }
@@ -328,7 +337,8 @@ document.addEventListener('mousemove', (ev) => {
   tip.style.display = 'block'; tip.style.left = `${ev.clientX + 16}px`; tip.style.top = `${ev.clientY + 12}px`;
 });
 
-live(); events(); invoice();
+// The table claims the colours first, so the invoice and events lists use the same ones.
+live().then(() => { events(); invoice(); });
 setInterval(live, 1000); setInterval(events, 2000); setInterval(invoice, 5000);
 </script>
 </body>

@@ -1,0 +1,50 @@
+soak start 2026-12-24T09:07:52Z, duration 600 s, tallyd pid 32692
+  t+   0 s  Windows free 865 MB  hibernated 5, running 5
+  t+  60 s  Windows free 584 MB  hibernated 8, running 2
+  t+ 120 s  Windows free 758 MB  hibernated 7, running 3
+  t+ 180 s  Windows free 1338 MB  hibernated 7, running 3
+  t+ 240 s  Windows free 1349 MB  hibernated 8, running 2
+  t+ 300 s  Windows free 1438 MB  hibernated 7, running 3
+  t+ 360 s  Windows free 1490 MB  hibernated 8, running 2
+  t+ 420 s  Windows free 1339 MB  hibernated 7, running 3
+  t+ 480 s  Windows free 1309 MB  hibernated 7, running 3
+  t+ 540 s  Windows free 1442 MB  hibernated 8, running 2
+
+lowest Windows free memory seen: 584 MB (the RAM guard acts below 450 MB)
+
+=== traffic: Tally total delta vs the sum of sysfs deltas over all of each machine's taps (606 s) ===
+machine    taps    tally sent      sysfs rx    tally recv      sysfs tx  result
+cm-a          1    1191545176    1191545176        321874        321874  PASS
+cm-b          1        321874        321874    1191545176    1191545176  PASS
+idle-1        0             0             0             0             0  PASS
+idle-2        0             0             0             0             0  PASS
+idle-3        0             0             0             0             0  PASS
+idle-4        1             0             0             0             0  PASS
+idle-5        1            70            70             0             0  PASS
+idle-6        1           140           140             0             0  PASS
+web           6          9042          9042          4170          4170  PASS
+web2          0             0             0             0             0  PASS
+
+=== ledger ===
+  5925 lines, 202 cluster events, duplicate positions: none
+  chain gaps (a 'from' that is not the previous 'to') in the soak: none
+  lines in the window: cluster:hibernated 9, cluster:running 6, tally:hibernate 9
+
+  phases over the window, per machine (wall 605.997 s):
+  machine      running s  hibernated s   other s       sum s  sum vs wall
+  cm-a           605.997         0.000     0.000     605.997  equal
+  cm-b           605.997         0.000     0.000     605.997  equal
+  idle-1           0.000       605.997     0.000     605.997  equal
+  idle-2           0.000       605.997     0.000     605.997  equal
+  idle-3           0.479       605.518     0.000     605.997  equal
+  idle-4          15.529       590.469     0.000     605.997  equal
+  idle-5          32.453       573.544     0.000     605.997  equal
+  idle-6          46.519       559.479     0.000     605.997  equal
+  web            338.494       267.503     0.000     605.997  equal
+  web2             0.000       605.997     0.000     605.997  equal
+
+=== tallyd itself ===
+  CPU 2.02 s over 606 s = 0.333 % of one core, with 10 machines; RSS 6.6 MiB
+
+RESULT: ALL PASS
+written to /home/ankit/tally/results/soak-20261224-0907.txt

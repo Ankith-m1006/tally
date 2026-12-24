@@ -1,0 +1,2 @@
+soak start 2026-12-24T09:03:29Z, duration 600 s, tallyd pid 32198
+  t+   0 s  Windows free 1332 MB  hibernated 1, running 3

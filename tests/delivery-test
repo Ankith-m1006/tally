@@ -1,0 +1,76 @@
+#!/usr/bin/env bash
+# delivery-test: "received" is what the guest actually takes off its tap.
+#
+# 1. A healthy guest (cm-b, receiving 20 MB from cm-a): Tally's received
+#    change == the tap's tx counter change, to the byte, and offered == received.
+# 2. A guest that is not reading: a throwaway machine (del-c) whose VMM is
+#    stopped (SIGSTOP, standing for a blocked VMM) while cm-a pings it.
+#    Offered goes up, received stays equal to the tap's tx counter, and
+#    offered - received is shown as not delivered. After SIGCONT the queued
+#    frames are delivered and the two meet again.
+#    del-c is removed at the end.
+set -u
+cd /home/ankit/virtax
+export VIRTAX_API_KEY="$(cat .virtax-state/api-key)" VIRTAX_API=172.22.61.39
+id_of() { ./vx machine list --json | python3 -I -c "import sys,json;m=[x for x in json.load(sys.stdin)['machines'] if x['name']=='$1'];print(m[0]['id'] if m else '')"; }
+ip_of() { ./vx machine list --json | python3 -I -c "import sys,json;m=[m for m in json.load(sys.stdin)['machines'] if m['id']=='$1'][0];print([d for d in m['shape']['devices'] if d['kind']=='net'][0]['address'])"; }
+tap_of() { python3 -I -c "import json;print(json.load(open('/var/lib/virtax/worker/held.json'))['$1']['taps'][0])"; }
+gx() { timeout "${T:-120}" ./vx machine exec "$1" -- sh -c "$2" 2>&1; }
+row() { python3 -I -c "import json;m=[m for m in json.load(open('/run/tally/stats.json'))['machines'] if m['machine_id']=='$1'][0];print(m['recv_bytes'],m['offered_bytes'],m['undelivered_bytes'],m.get('stuck'))"; }
+txb() { cat /sys/class/net/$1/statistics/tx_bytes; }
+fail=0
+check() { if [ "$2" = "$3" ]; then echo "  PASS  $1: $2"; else echo "  FAIL  $1: $2 vs $3"; fail=1; fi; }
+
+A=$(id_of cm-a); B=$(id_of cm-b); BIP=$(ip_of $B); BT=$(tap_of $B)
+gx $A "killall rr 2>/dev/null; pkill -f '[w]hile :; do /root/rr tx'; true" >/dev/null
+gx $B "killall rr 2>/dev/null; nohup sh -c 'while :; do /root/rr rx 9100 >/dev/null; done' >/dev/null 2>&1 </dev/null & echo" >/dev/null
+sleep 3
+echo "== 1. healthy guest: cm-b receives 20 MB from cm-a (tap $BT)"
+read r0 o0 u0 s0 <<<"$(row $B)"; x0=$(txb $BT)
+gx $A "/root/rr tx $BIP 9100 20000000" >/dev/null; sleep 3
+read r1 o1 u1 s1 <<<"$(row $B)"; x1=$(txb $BT)
+check "received change == tap tx change" $((r1 - r0)) $((x1 - x0))
+check "offered change == received change" $((o1 - o0)) $((r1 - r0))
+
+echo "== 2. a guest that is not reading"
+lid() { ./vx "$1" list --json | python3 -I -c "import sys,json;d=json.load(sys.stdin);d=next(v for v in d.values() if isinstance(v,list));m=[x for x in d if x.get('name')=='$2'];print(m[0]['id'] if m else '')"; }
+NET=$(lid network tally-net)
+./vx disk from-image docker.io/library/alpine:3.21 --name del-c-disk >/dev/null; DD=$(lid disk del-c-disk); ./vx disk wait $DD >/dev/null
+./vx machine create $DD --name del-c --cpus 1 --memory 128M --net eth0=$NET -- sleep 86400 >/dev/null
+C=$(id_of del-c); [ -z "$C" ] && { echo "could not create del-c"; exit 1; }
+./vx machine wait $C running >/dev/null 2>&1; sleep 8
+CIP=$(ip_of $C); CT=$(tap_of $C); PID=$(python3 -I - "$CT" <<'EOF'
+import os, sys
+for p in os.listdir('/proc'):
+    if not p.isdigit(): continue
+    try:
+        if open(f'/proc/{p}/comm').read().strip() != 'virtax-vmm': continue
+        for fd in os.listdir(f'/proc/{p}/fdinfo'):
+            if f'iff:\t{sys.argv[1]}' in open(f'/proc/{p}/fdinfo/{fd}').read(): print(p); raise SystemExit
+    except (OSError, PermissionError): pass
+EOF
+)
+echo "  del-c $C at $CIP, tap $CT, VMM pid $PID"
+[ -z "$PID" ] && { echo "no VMM found for del-c"; exit 1; }
+gx $A "ping -c 3 -W 2 $CIP" | tail -1
+sleep 2; read r0 o0 u0 s0 <<<"$(row $C)"
+# SIGSTOP on this throwaway machine's own VMM stands for a VMM that is blocked
+# (as in the disk-segment hang in docs/virtax-notes.md): it reads nothing from
+# the tap. `vx machine pause` is not the same: the paused VMM keeps moving
+# frames from the tap into the guest's receive queue, so they count as
+# received (results/delivery-test-*-vx-pause.txt).
+kill -STOP $PID
+gx $A "ping -c 40 -i 0.1 -W 1 $CIP" | tail -2
+sleep 3; read r1 o1 u1 s1 <<<"$(row $C)"; x1=$(txb $CT)
+echo "  while paused: offered +$((o1 - o0)) B, received +$((r1 - r0)) B, shown as not delivered $u1 B"
+check "received == tap tx counter (paused)" $r1 $x1
+[ $((o1 - o0)) -gt $((r1 - r0)) ] && echo "  PASS  offered > received while the guest reads nothing" || { echo "  FAIL  offered did not go above received"; fail=1; }
+[ "$u1" -gt 0 ] && echo "  PASS  not delivered is shown: $u1 B" || { echo "  FAIL  nothing shown as not delivered"; fail=1; }
+kill -CONT $PID
+sleep 5; read r2 o2 u2 s2 <<<"$(row $C)"; x2=$(txb $CT)
+echo "  after SIGCONT: offered $o2 B, received $r2 B, not delivered $u2 B"
+check "received == tap tx counter (resumed)" $r2 $x2
+echo "  (frames still in the tap's queue are delivered when the VMM reads again; frames over the queue length are dropped)"
+./vx machine stop $C >/dev/null 2>&1; ./vx machine wait $C stopped >/dev/null 2>&1
+./vx machine remove $C --disks all 2>&1 | sed "s/$VIRTAX_API_KEY/[REDACTED]/g" | tail -1
+[ $fail = 0 ] && echo "RESULT: ALL PASS" || echo "RESULT: SOME CHECKS FAILED"

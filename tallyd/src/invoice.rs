@@ -2,7 +2,7 @@
 //!
 //! Every quantity is an exact integer that Tally measured: running time in µs
 //! from the ledger, CPU in µs (the vCPU threads' schedstat), bytes from the TCX
-//! counters. Each line's amount is an exact fraction; the machine and grand
+//! counters (received: what the guest actually took off its tap). Each line's amount is an exact fraction; the machine and grand
 //! totals are summed exactly and rounded once, to 1e-6 of the currency. The
 //! amounts shown on each line are rounded for display only.
 //!
@@ -86,11 +86,13 @@ struct Usage {
     sent: u64,
     recv: u64,
     cpu_us: u64,
+    /// Offered to the guest (TCX egress); not billed, shown next to received.
+    offered: u64,
 }
 
 fn usage_of(row: &Value) -> Usage {
     let g = |k: &str| row.get(k).and_then(|x| x.as_u64()).unwrap_or(0);
-    Usage { sent: g("sent_bytes"), recv: g("recv_bytes"), cpu_us: g("cpu_vcpu_sched_us") }
+    Usage { sent: g("sent_bytes"), recv: g("recv_bytes"), cpu_us: g("cpu_vcpu_sched_us"), offered: g("offered_bytes") }
 }
 
 /// Usage samples: (unix µs, machine -> usage), oldest first.
@@ -104,7 +106,7 @@ fn load_samples(state_dir: &str) -> Vec<(i64, BTreeMap<String, Usage>)> {
             .iter()
             .map(|(id, a)| {
                 let g = |i: usize| a.get(i).and_then(|x| x.as_u64()).unwrap_or(0);
-                (id.clone(), Usage { sent: g(0), recv: g(1), cpu_us: g(2) })
+                (id.clone(), Usage { sent: g(0), recv: g(1), cpu_us: g(2), offered: if a.as_array().is_some_and(|x| x.len() > 3) { g(3) } else { g(1) } })
             })
             .collect();
         out.push((ledger::to_us_int(ts), map));
@@ -118,7 +120,7 @@ pub fn sample_line(stats: &Value) -> String {
     for r in stats["machines"].as_array().into_iter().flatten() {
         if let Some(id) = r["machine_id"].as_str() {
             let u = usage_of(r);
-            m.insert(id.to_string(), json!([u.sent, u.recv, u.cpu_us]));
+            m.insert(id.to_string(), json!([u.sent, u.recv, u.cpu_us, u.offered]));
         }
     }
     json!({ "ts": stats["time"], "m": m }).to_string()
@@ -149,7 +151,9 @@ pub fn build(cfg: &config::Config, stats: &Value, w: &Window, only: Option<&str>
     let ledger = ledger::Ledger::open(&cfg.state_dir)?;
     let now_us = ledger::to_us_int(stats["time"].as_f64().unwrap_or_else(ledger::now));
     let samples = load_samples(&cfg.state_dir);
-    let from_us = w.from.map(ledger::to_us_int).unwrap_or(0);
+    // Nothing before the last `tally reset` is billed.
+    let floor = ledger.reset_us.unwrap_or(0);
+    let from_us = w.from.map(ledger::to_us_int).unwrap_or(floor).max(floor);
     let to_us = w.to.map(ledger::to_us_int).unwrap_or(now_us).min(now_us);
     if to_us <= from_us {
         bail!("the window is empty: --to must be after --from");
@@ -161,7 +165,7 @@ pub fn build(cfg: &config::Config, stats: &Value, w: &Window, only: Option<&str>
         if !is_start && at_us >= now_us {
             return (live.get(id).map(|r| usage_of(r)).unwrap_or_default(), Some(now_us));
         }
-        if is_start && w.from.is_none() {
+        if is_start && (w.from.is_none() || ledger.reset_us.is_some_and(|r| at_us <= r)) {
             return (Usage::default(), None);
         }
         match samples.iter().rev().find(|(t, _)| *t <= at_us) {
@@ -213,6 +217,8 @@ pub fn build(cfg: &config::Config, stats: &Value, w: &Window, only: Option<&str>
             "phase_us": phases,
             "cpu_used_us": qty["cpu_second_used"] as i64,
             "sent_bytes": qty["gb_sent"] as i64, "recv_bytes": qty["gb_received"] as i64,
+            "offered_bytes": d(u0.offered, u1.offered) as i64,
+            "undelivered_bytes": (d(u0.offered, u1.offered) - qty["gb_received"]).max(0) as i64,
             "counters_read": { "from": iso(t0), "to": iso(t1) },
             "lines": lines, "total": money(total),
         }));
@@ -220,7 +226,8 @@ pub fn build(cfg: &config::Config, stats: &Value, w: &Window, only: Option<&str>
     machines.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()).then(a["machine_id"].as_str().cmp(&b["machine_id"].as_str())));
     Ok(json!({
         "prices": { "label": prices.label, "currency": prices.currency, "per_unit": prices.text },
-        "from": if w.from.is_some() { Some(ledger::rfc3339(from_us as f64 / 1e6)) } else { None },
+        "from": if w.from.is_some() || ledger.reset_us.is_some() { Some(ledger::rfc3339(from_us as f64 / 1e6)) } else { None },
+        "since_reset": ledger.reset_us.map(|r| ledger::rfc3339(r as f64 / 1e6)),
         "to": ledger::rfc3339(to_us as f64 / 1e6),
         "machines": machines,
         "total": money(grand),
@@ -250,6 +257,13 @@ pub fn render(inv: &Value) -> String {
             us("sent_bytes"),
             us("recv_bytes"),
         );
+        if us("undelivered_bytes") > 0 {
+            s += &format!(
+                "  offered to the guest {} B, of which {} B were not delivered (dropped or still queued; not billed)\n",
+                us("offered_bytes"),
+                us("undelivered_bytes")
+            );
+        }
         if let Some(r) = m["counters_read"]["from"].as_str() {
             s += &format!("  counters read at {r} and {}\n", m["counters_read"]["to"].as_str().unwrap_or(""));
         }

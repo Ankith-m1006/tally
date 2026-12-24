@@ -16,6 +16,17 @@ pub struct Cpu {
     pub vcpu_sched_us: u64,
 }
 
+impl Cpu {
+    /// Field by field, never below zero.
+    pub fn minus(self, o: Cpu) -> Cpu {
+        Cpu {
+            vmm_us: self.vmm_us.saturating_sub(o.vmm_us),
+            vcpu_us: self.vcpu_us.saturating_sub(o.vcpu_us),
+            vcpu_sched_us: self.vcpu_sched_us.saturating_sub(o.vcpu_sched_us),
+        }
+    }
+}
+
 impl std::ops::AddAssign for Cpu {
     fn add_assign(&mut self, o: Cpu) {
         self.vmm_us += o.vmm_us;
