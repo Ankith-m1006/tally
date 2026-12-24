@@ -1,0 +1,49 @@
+
+== 1. Start five machines
+  web    woke running   0.32 s
+  app-1  woke running   0.37 s
+  app-2  woke running   0.41 s
+  app-3  woke running   0.30 s
+  app-4  woke running   0.37 s
+  Tally is metering them all: open http://localhost:7070
+
+== 2. 300 requests to web through https://web.172-22-61-39.sslip.io
+  300 of 300 answered 200 in 3.34 s
+  Tally: web sent 372KB, received 97KB. Watch its bar on the dashboard.
+
+== 3. Stop. Tally puts web to sleep after 60 s with no traffic
+  web: running    no traffic for   1.0 s
+  web: running    no traffic for  11.0 s
+  web: running    no traffic for  21.0 s
+  web: running    no traffic for  32.0 s
+  web: running    no traffic for  42.0 s
+  web: running    no traffic for  52.0 s
+  web: hibernated after 61.49 s of waiting (ledger: action hibernate)
+  app-3 and app-4 are opted in too; app-1 and app-2 are not, so they stay up.
+
+== 4. One request: the host wakes web
+  HTTP 200, first byte after 0.308885 s, wake included
+  web is running again
+
+== 5. The invoice (demo prices, made up)
+Tally invoice  2026-12-24T09:05:14.061180Z to 2026-12-24T09:26:31.102662Z
+Prices: demo prices, made up (DEMO)
+
+web  mch_0459758781d3e388c247  (1 vCPU, 256 MiB)
+  running 573.801648 s   CPU used 3.361004 s   sent 457082 B   received 121567 B
+  CPU used (vCPU threads)              3.361004 CPU-s  x   0.000050 =       0.000168 DEMO
+  memory while running               143.450412 GiB-s  x   0.000004 =       0.000574 DEMO
+  sent                                 0.000457 GB     x   0.090000 =       0.000041 DEMO
+  received                             0.000122 GB     x   0.010000 =       0.000001 DEMO
+  machine total                                                               0.000784 DEMO
+
+TOTAL                                                                       0.000784 DEMO
+  every machine on the node, since the last reset:
+TOTAL                                                                       0.260807 DEMO
+
+== 6. Exact bytes: 10 000 000 B from app-1 to app-2
+  app-1 sent      Tally   10012964 B   kernel (tap rx)   10012964 B   equal
+  app-2 received  Tally   10012964 B   kernel (tap tx)   10012964 B   equal
+  (10 000 000 B of payload plus TCP/IP and Ethernet headers: L2 frames, as the tap carries them)
+
+== Done in 76.87 s
