@@ -1,13 +1,21 @@
-//! tallyd: counts every byte each virtax machine sends and receives.
+//! tallyd: meters every virtax machine: network bytes, CPU time, and billable
+//! running time, and puts opted-in idle machines to sleep.
 //!
-//! tallyd [run]     attach to every virtax tap, follow netlink for new and
-//!                  removed taps, and print one JSON line a second
+//! tallyd [run]     attach to every tap, follow taps, cluster events and CPU,
+//!                  write /run/tally/stats.json each second, hibernate idle
+//!                  opted-in machines
 //! tallyd attach    attach to every tap present now, then exit
-//! tallyd once      print one JSON snapshot from the pinned maps, then exit
+//! tallyd once      one JSON snapshot of the raw per-tap kernel counters
+//! tallyd status    the daemon's latest per-machine line (/run/tally/stats.json)
 //! tallyd detach    stop a running tallyd, remove all of Tally's links and pins
 //!
 //! Tally never touches virtax's own programs, maps or pins: its links are
 //! separate TCX links pinned under /sys/fs/bpf/tally.
+
+mod config;
+mod cpu;
+mod ledger;
+mod vx;
 
 use anyhow::{bail, Context, Result};
 use aya::{
@@ -15,23 +23,24 @@ use aya::{
     programs::{links::FdLink, tc::TcAttachOptions, LinkOrder, SchedClassifier, TcAttachType},
     Ebpf, EbpfLoader,
 };
+use serde_json::{json, Value};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet, VecDeque},
     fs,
     path::Path,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    sync::mpsc,
+    time::{Duration, Instant},
 };
 
 const PIN_DIR: &str = "/sys/fs/bpf/tally";
 const RUN_DIR: &str = "/run/tally";
 const HELD: &str = "/var/lib/virtax/worker/held.json";
 const TAP_PREFIX: &str = "virtax-x";
-const MAPS: [&str; 2] = ["TALLY_SENT", "TALLY_RECV"];
 
 static BPF_OBJ: &[u8] = aya::include_bytes_aligned!(concat!(env!("OUT_DIR"), "/tally.bpf.o"));
 
 #[repr(C)]
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, Debug)]
 struct Counts {
     bytes: u64,
     packets: u64,
@@ -44,18 +53,24 @@ fn main() -> Result<()> {
         "run" => run(),
         "attach" => {
             let mut bpf = load()?;
-            let n = sync_taps(&mut bpf)?;
-            eprintln!("tallyd: attached to {n} new tap(s)");
+            let (new, _) = sync_taps(&mut bpf)?;
+            eprintln!("tallyd: attached to {} new tap(s)", new.len());
             Ok(())
         }
         "once" => {
             println!("{}", snapshot()?);
             Ok(())
         }
+        "status" => {
+            print!("{}", fs::read_to_string(format!("{RUN_DIR}/stats.json")).context("no stats: is tallyd running?")?);
+            Ok(())
+        }
         "detach" => detach(),
-        _ => bail!("usage: tallyd [run|attach|once|detach]"),
+        _ => bail!("usage: tallyd [run|attach|once|status|detach]"),
     }
 }
+
+// ---------------------------------------------------------------- BPF and taps
 
 /// Load the BPF object; maps are pinned by name under PIN_DIR and reused if present.
 fn load() -> Result<Ebpf> {
@@ -91,11 +106,27 @@ fn pin_path(tap: &str, ifindex: u32, dir: &str) -> String {
     format!("{PIN_DIR}/link-{tap}-{ifindex}-{dir}")
 }
 
-/// Attach to taps that have no link yet; drop pins of taps that are gone.
-/// Returns how many taps were newly attached.
-fn sync_taps(bpf: &mut Ebpf) -> Result<usize> {
+fn sum_values(v: &PerCpuValues<Counts>) -> Counts {
+    let mut c = Counts::default();
+    for x in v.iter() {
+        c.bytes += x.bytes;
+        c.packets += x.packets;
+    }
+    c
+}
+
+/// A tap that went away, with the last counts its map entries held.
+struct Gone {
+    ifindex: u32,
+    sent: Counts,
+    recv: Counts,
+}
+
+/// Attach to taps that have no link yet; drop pins and map entries of taps
+/// that are gone, handing back their final counts.
+fn sync_taps(bpf: &mut Ebpf) -> Result<(Vec<Seed>, Vec<Gone>)> {
     let now = taps();
-    // Remove pins (and counts) of taps that no longer exist or changed ifindex.
+    let mut gone: BTreeMap<u32, Gone> = BTreeMap::new();
     if let Ok(dir) = fs::read_dir(PIN_DIR) {
         for e in dir.flatten() {
             let f = e.file_name().to_string_lossy().into_owned();
@@ -103,20 +134,28 @@ fn sync_taps(bpf: &mut Ebpf) -> Result<usize> {
             let mut parts = rest.rsplitn(3, '-');
             let (_dir, idx, tap) = (parts.next(), parts.next(), parts.next());
             let (Some(idx), Some(tap)) = (idx.and_then(|s| s.parse::<u32>().ok()), tap) else { continue };
-            if now.get(tap) != Some(&idx) {
-                let _ = fs::remove_file(e.path());
-                for m in MAPS {
+            if now.get(tap) == Some(&idx) {
+                continue;
+            }
+            let _ = fs::remove_file(e.path());
+            if !gone.contains_key(&idx) {
+                let mut g = Gone { ifindex: idx, sent: Counts::default(), recv: Counts::default() };
+                for (m, slot) in [("TALLY_SENT", 0), ("TALLY_RECV", 1)] {
                     if let Some(map) = bpf.map_mut(m) {
                         if let Ok(mut h) = PerCpuHashMap::<_, u32, Counts>::try_from(map) {
+                            if let Ok(v) = h.get(&idx, 0) {
+                                if slot == 0 { g.sent = sum_values(&v) } else { g.recv = sum_values(&v) }
+                            }
                             let _ = h.remove(&idx);
                         }
                     }
                 }
-                eprintln!("tallyd: tap {tap} (ifindex {idx}) is gone; removed {f}");
+                eprintln!("tallyd: tap {tap} (ifindex {idx}) is gone: final sent {} B, recv {} B", g.sent.bytes, g.recv.bytes);
+                gone.insert(idx, g);
             }
         }
     }
-    let mut attached = 0;
+    let mut attached = Vec::new();
     for (tap, &idx) in &now {
         let mut new = false;
         for (prog_name, kind, dir, map_name) in [
@@ -143,18 +182,65 @@ fn sync_taps(bpf: &mut Ebpf) -> Result<usize> {
             new = true;
         }
         if new {
-            attached += 1;
-            eprintln!("tallyd: attached to {tap} (ifindex {idx})");
+            // What crossed the tap before our links were in place: the tap's own
+            // kernel counters (which equal Tally's, see milestone 1) minus what
+            // Tally has counted, read with no traffic in between.
+            let mut seed = Seed { ifindex: idx, sent: Counts::default(), recv: Counts::default() };
+            for _ in 0..20 {
+                let b1 = bpf_counts(bpf, idx);
+                let (rx, tx) = (sysfs(tap, "rx"), sysfs(tap, "tx"));
+                let b2 = bpf_counts(bpf, idx);
+                if let (Some(rx), Some(tx)) = (rx, tx) {
+                    if b1.0.packets == b2.0.packets && b1.1.packets == b2.1.packets {
+                        seed.sent = Counts { bytes: rx.bytes.saturating_sub(b1.0.bytes), packets: rx.packets.saturating_sub(b1.0.packets) };
+                        seed.recv = Counts { bytes: tx.bytes.saturating_sub(b1.1.bytes), packets: tx.packets.saturating_sub(b1.1.packets) };
+                        break;
+                    }
+                }
+            }
+            attached.push(seed);
+            eprintln!(
+                "tallyd: attached to {tap} (ifindex {idx}); before attach it had sent {} B and received {} B",
+                seed.sent.bytes, seed.recv.bytes
+            );
         }
     }
-    Ok(attached)
+    Ok((attached, gone.into_values().collect()))
+}
+
+/// Traffic a tap carried before Tally's links were attached to it.
+#[derive(Clone, Copy, Debug)]
+struct Seed {
+    ifindex: u32,
+    sent: Counts,
+    recv: Counts,
+}
+
+fn bpf_counts(bpf: &mut Ebpf, idx: u32) -> (Counts, Counts) {
+    let mut out = (Counts::default(), Counts::default());
+    for (m, slot) in [("TALLY_SENT", 0), ("TALLY_RECV", 1)] {
+        if let Some(map) = bpf.map_mut(m) {
+            if let Ok(h) = PerCpuHashMap::<_, u32, Counts>::try_from(map) {
+                if let Ok(v) = h.get(&idx, 0) {
+                    if slot == 0 { out.0 = sum_values(&v) } else { out.1 = sum_values(&v) }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// A tap's own counters, dir "rx" (sent by the guest) or "tx" (received by it).
+fn sysfs(tap: &str, dir: &str) -> Option<Counts> {
+    let r = |f: &str| fs::read_to_string(format!("/sys/class/net/{tap}/statistics/{dir}_{f}")).ok()?.trim().parse::<u64>().ok();
+    Some(Counts { bytes: r("bytes")?, packets: r("packets")? })
 }
 
 /// tap -> machine id, from the worker's own record of what it holds.
 fn machines_by_tap() -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
     let Ok(s) = fs::read_to_string(HELD) else { return out };
-    let Ok(v) = serde_json::from_str::<serde_json::Value>(&s) else { return out };
+    let Ok(v) = serde_json::from_str::<Value>(&s) else { return out };
     if let Some(obj) = v.as_object() {
         for (machine, held) in obj {
             for t in held.get("taps").and_then(|t| t.as_array()).into_iter().flatten() {
@@ -196,17 +282,10 @@ fn open_pinned(name: &str) -> Result<PerCpuHashMap<MapData, u32, Counts>> {
 }
 
 fn sum(map: &PerCpuHashMap<MapData, u32, Counts>, idx: u32) -> Counts {
-    let mut c = Counts::default();
-    if let Ok(v) = map.get(&idx, 0) {
-        for x in v.iter() {
-            c.bytes += x.bytes;
-            c.packets += x.packets;
-        }
-    }
-    c
+    map.get(&idx, 0).map(|v| sum_values(&v)).unwrap_or_default()
 }
 
-/// One JSON line: every tap that has a Tally link, with its machine and counts.
+/// One JSON line of the raw kernel counters of every tap that has a Tally link.
 fn snapshot() -> Result<String> {
     let sent = open_pinned("TALLY_SENT")?;
     let recv = open_pinned("TALLY_RECV")?;
@@ -218,20 +297,15 @@ fn snapshot() -> Result<String> {
             continue;
         }
         let (s, r) = (sum(&sent, idx), sum(&recv, idx));
-        rows.push(serde_json::json!({
-            "machine_id": machines.get(&tap),
-            "tap": tap,
-            "ifindex": idx,
-            "vmm_pid": vmms.get(&tap),
-            "sent_bytes": s.bytes,
-            "sent_packets": s.packets,
-            "recv_bytes": r.bytes,
-            "recv_packets": r.packets,
+        rows.push(json!({
+            "machine_id": machines.get(&tap), "tap": tap, "ifindex": idx, "vmm_pid": vmms.get(&tap),
+            "sent_bytes": s.bytes, "sent_packets": s.packets, "recv_bytes": r.bytes, "recv_packets": r.packets,
         }));
     }
-    let t = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs_f64();
-    Ok(serde_json::json!({ "time": t, "machines": rows }).to_string())
+    Ok(json!({ "time": ledger::now(), "machines": rows }).to_string())
 }
+
+// ---------------------------------------------------------------- netlink
 
 /// A netlink socket that becomes readable whenever a link is added or removed.
 fn link_watch() -> Result<i32> {
@@ -262,31 +336,414 @@ fn wait_links(fd: i32, ms: i32) -> bool {
     true
 }
 
+// ---------------------------------------------------------------- per-machine state
+
+/// Network totals of one machine over all the taps it has had.
+#[derive(Clone, Copy, Default, Debug)]
+struct Net {
+    sb: u64,
+    sp: u64,
+    rb: u64,
+    rp: u64,
+}
+
+impl Net {
+    fn add(&mut self, s: Counts, r: Counts) {
+        self.sb += s.bytes;
+        self.sp += s.packets;
+        self.rb += r.bytes;
+        self.rp += r.packets;
+    }
+    fn with(self, s: Counts, r: Counts) -> Net {
+        let mut n = self;
+        n.add(s, r);
+        n
+    }
+    fn plus(self, o: Net) -> Net {
+        Net { sb: self.sb + o.sb, sp: self.sp + o.sp, rb: self.rb + o.rb, rp: self.rp + o.rp }
+    }
+    fn total_bytes(&self) -> u64 {
+        self.sb + self.rb
+    }
+}
+
+#[derive(Default, Debug)]
+struct Meter {
+    /// Totals of taps and VMMs that are gone.
+    net_done: Net,
+    cpu_done: cpu::Cpu,
+    /// The live tap (ifindex) and its counts, and the live VMM and its CPU.
+    live_ifindex: Option<u32>,
+    live_net: Net,
+    live_pid: Option<u32>,
+    live_cpu: cpu::Cpu,
+    /// (when, total bytes) samples for the idle window.
+    samples: VecDeque<(Instant, u64)>,
+    /// Since when the machine has been up on its current tap.
+    awake_since: Option<Instant>,
+    hibernate_asked: bool,
+    /// What the live tap carried before Tally attached to it (part of live_net).
+    live_seed: Net,
+}
+
+fn state_path(cfg: &config::Config) -> String {
+    format!("{}/meters.json", cfg.state_dir)
+}
+
+fn net_json(n: Net) -> Value {
+    json!([n.sb, n.sp, n.rb, n.rp])
+}
+fn net_from(v: &Value) -> Net {
+    let g = |i: usize| v.get(i).and_then(|x| x.as_u64()).unwrap_or(0);
+    Net { sb: g(0), sp: g(1), rb: g(2), rp: g(3) }
+}
+fn cpu_json(c: cpu::Cpu) -> Value {
+    json!([c.vmm_us, c.vcpu_us, c.vcpu_sched_us])
+}
+fn cpu_from(v: &Value) -> cpu::Cpu {
+    let g = |i: usize| v.get(i).and_then(|x| x.as_u64()).unwrap_or(0);
+    cpu::Cpu { vmm_us: g(0), vcpu_us: g(1), vcpu_sched_us: g(2) }
+}
+
+fn save_meters(cfg: &config::Config, meters: &BTreeMap<String, Meter>) -> Result<()> {
+    let mut o = serde_json::Map::new();
+    for (id, m) in meters {
+        o.insert(
+            id.clone(),
+            json!({
+                "net_done": net_json(m.net_done), "cpu_done": cpu_json(m.cpu_done),
+                "live_ifindex": m.live_ifindex, "live_net": net_json(m.live_net), "live_seed": net_json(m.live_seed),
+                "live_pid": m.live_pid, "live_cpu": cpu_json(m.live_cpu),
+            }),
+        );
+    }
+    o.insert("_saved_at".into(), json!(ledger::now()));
+    let p = state_path(cfg);
+    let tmp = format!("{p}.tmp");
+    fs::write(&tmp, Value::Object(o).to_string())?;
+    fs::rename(&tmp, &p)?;
+    Ok(())
+}
+
+/// Rebuild meters after a restart. A live tap whose Tally link is still pinned
+/// keeps counting in the kernel, so it stays live; one whose pin is gone (the
+/// WSL instance restarted) is closed out with its last saved counts. The same
+/// for a VMM that is still running or gone.
+fn load_meters(cfg: &config::Config) -> BTreeMap<String, Meter> {
+    let mut out = BTreeMap::new();
+    let Ok(s) = fs::read_to_string(state_path(cfg)) else { return out };
+    let Ok(Value::Object(o)) = serde_json::from_str::<Value>(&s) else { return out };
+    let pinned: BTreeSet<u32> = taps()
+        .into_iter()
+        .filter(|(t, i)| Path::new(&pin_path(t, *i, "sent")).exists())
+        .map(|(_, i)| i)
+        .collect();
+    for (id, v) in o {
+        if id.starts_with('_') {
+            continue;
+        }
+        let mut m = Meter { net_done: net_from(&v["net_done"]), cpu_done: cpu_from(&v["cpu_done"]), ..Default::default() };
+        let live_if = v["live_ifindex"].as_u64().map(|x| x as u32);
+        let live_net = net_from(&v["live_net"]);
+        match live_if {
+            Some(i) if pinned.contains(&i) => {
+                m.live_ifindex = Some(i);
+                m.live_seed = net_from(&v["live_seed"]);
+            }
+            _ => m.net_done = m.net_done.plus(live_net),
+        }
+        let live_pid = v["live_pid"].as_u64().map(|x| x as u32);
+        let live_cpu = cpu_from(&v["live_cpu"]);
+        match live_pid {
+            Some(p) if fs::read_to_string(format!("/proc/{p}/comm")).is_ok_and(|c| c.trim() == "virtax-vmm") => m.live_pid = Some(p),
+            _ => m.cpu_done += live_cpu,
+        }
+        out.insert(id, m);
+    }
+    out
+}
+
+// ---------------------------------------------------------------- the daemon
+
 fn run() -> Result<()> {
+    let cfg = config::Config::load();
     fs::create_dir_all(RUN_DIR)?;
+    fs::create_dir_all(&cfg.state_dir)?;
     fs::write(format!("{RUN_DIR}/tallyd.pid"), std::process::id().to_string())?;
+
+    let last_beat = fs::read_to_string(state_path(&cfg))
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .and_then(|v| v["_saved_at"].as_f64());
+    let mut meters = load_meters(&cfg);
     let mut bpf = load()?;
     let nl = link_watch()?;
-    sync_taps(&mut bpf)?;
+    let mut ledger = ledger::Ledger::open(&cfg.state_dir)?;
+    // The whole instance (WSL) was down since tallyd last saved: every virtax
+    // service and VMM was down with it, though the cluster records no phase
+    // change. Mark that time as not running. A crash of tallyd alone is not a
+    // gap: the machines ran on.
+    if let (Some(beat), Some(up)) = (last_beat, instance_start()) {
+        if up > beat {
+            let ids: Vec<String> = ledger.changes.keys().cloned().collect();
+            for id in ids {
+                if ledger.last_phase(&id) == Some("running") {
+                    ledger.node_gap(&id, beat, ledger::now())?;
+                    eprintln!("tallyd: node was down {:.1} s; {id} not billed for it", up - beat);
+                }
+            }
+        }
+    }
+    eprintln!(
+        "tallyd: started; idle_after_secs={} idle_threshold_bytes={} sleep_label={} ledger resumes after {:?}",
+        cfg.idle_after_secs, cfg.idle_threshold_bytes, cfg.sleep_label, ledger.last_at
+    );
+    let (ev_tx, ev_rx) = mpsc::channel();
+    vx::follow_events(cfg.clone(), ledger.last_at, ev_tx);
+    let (hib_tx, hib_rx) = mpsc::channel::<(String, Result<String>)>();
+
+    let mut machines: BTreeMap<String, vx::MachineInfo> = BTreeMap::new();
+    let mut mismatch: BTreeMap<String, u32> = BTreeMap::new();
+    let mut tap_owner: BTreeMap<u32, String> = BTreeMap::new();
+    let mut seeds: BTreeMap<u32, Seed> = BTreeMap::new();
+    let mut last_list = Instant::now() - Duration::from_secs(60);
+    let mut dirty_taps = true;
     let tick = Duration::from_secs(1);
-    let mut next = Instant::now() + tick;
+    let mut next = Instant::now();
+    let sel = cfg.sleep_label.split_once('=').map(|(k, v)| (k.to_string(), v.to_string()));
+
     loop {
         let left = next.saturating_duration_since(Instant::now()).as_millis() as i32;
         if wait_links(nl, left) {
-            // Let the worker finish setting the tap up, then attach.
-            std::thread::sleep(Duration::from_millis(50));
-            if let Err(e) = sync_taps(&mut bpf) {
-                eprintln!("tallyd: {e:#}");
+            dirty_taps = true;
+        }
+
+        // Taps: attach new ones at once (not at the next tick), close out gone
+        // ones into their machine's totals.
+        if dirty_taps {
+            dirty_taps = false;
+            match sync_taps(&mut bpf) {
+                Ok((new, gone)) => {
+                    let owners = if new.is_empty() { BTreeMap::new() } else { machines_by_tap() };
+                    let idx_tap: BTreeMap<u32, String> = taps().into_iter().map(|(t, i)| (i, t)).collect();
+                    for s in new {
+                        if let Some(id) = idx_tap.get(&s.ifindex).and_then(|t| owners.get(t)) {
+                            tap_owner.insert(s.ifindex, id.clone());
+                        }
+                        seeds.insert(s.ifindex, s);
+                    }
+                    for g in gone {
+                        let seed = seeds.remove(&g.ifindex);
+                        if let Some(id) = tap_owner.remove(&g.ifindex) {
+                            let m = meters.entry(id).or_default();
+                            m.net_done.add(g.sent, g.recv);
+                            match seed {
+                                Some(s) => m.net_done.add(s.sent, s.recv),
+                                // Seed from before a tallyd restart, kept in the meter.
+                                None if m.live_ifindex == Some(g.ifindex) => m.net_done = m.net_done.plus(m.live_seed),
+                                None => {}
+                            }
+                            if m.live_ifindex == Some(g.ifindex) {
+                                m.live_ifindex = None;
+                                m.live_net = Net::default();
+                                m.live_seed = Net::default();
+                            }
+                        }
+                    }
+                }
+                Err(e) => eprintln!("tallyd: {e:#}"),
             }
+        }
+        if Instant::now() < next {
             continue;
         }
         next += tick;
-        let line = snapshot()?;
+
+        // Cluster events -> ledger.
+        while let Ok(ev) = ev_rx.try_recv() {
+            match ledger.cluster_change(ev.at, &ev.time, &ev.machine, &ev.from, &ev.to) {
+                Ok(true) => {
+                    if let Some(m) = machines.get_mut(&ev.machine) {
+                        m.phase = ev.to.clone();
+                    }
+                    let mt = meters.entry(ev.machine.clone()).or_default();
+                    if ev.to != "running" {
+                        mt.awake_since = None;
+                    }
+                    mt.hibernate_asked = false;
+                }
+                Ok(false) => {}
+                Err(e) => eprintln!("tallyd: ledger: {e:#}"),
+            }
+        }
+        while let Ok((id, r)) = hib_rx.try_recv() {
+            match r {
+                Ok(_) => eprintln!("tallyd: {id} hibernated"),
+                Err(e) => {
+                    eprintln!("tallyd: hibernate {id}: {e:#}");
+                    let _ = ledger.action(&id, "hibernate-failed", &format!("{e:#}"));
+                    if let Some(m) = meters.get_mut(&id) {
+                        m.hibernate_asked = false;
+                    }
+                }
+            }
+        }
+
+        // Machine list every 5 s: names, labels, and a phase check of the ledger.
+        if last_list.elapsed() >= Duration::from_secs(5) {
+            last_list = Instant::now();
+            match vx::list_machines(&cfg) {
+                Ok(list) => {
+                    machines = list.into_iter().map(|m| (m.id.clone(), m)).collect();
+                    for (id, m) in &machines {
+                        let known = ledger.last_phase(id).map(str::to_string);
+                        if known.as_deref() == Some(m.phase.as_str()) || m.phase.is_empty() {
+                            mismatch.remove(id);
+                            continue;
+                        }
+                        // A machine new to the ledger is recorded at once; a phase that
+                        // differs must hold for two lists (10 s), so events still being
+                        // replayed after a restart are not doubled by an observation.
+                        let n = mismatch.entry(id.clone()).or_insert(0);
+                        *n += 1;
+                        if known.is_none() || *n >= 2 {
+                            mismatch.remove(id);
+                            if let Err(e) = ledger.observed(id, known.as_deref(), &m.phase) {
+                                eprintln!("tallyd: ledger: {e:#}");
+                            }
+                        }
+                    }
+                }
+                Err(e) => eprintln!("tallyd: {e:#}"),
+            }
+        }
+
+        // Counters and CPU for every tap.
+        let by_tap = machines_by_tap();
+        let vmms = vmm_by_tap();
+        let (sent, recv) = (open_pinned("TALLY_SENT"), open_pinned("TALLY_RECV"));
+        let mut rows_tap: BTreeMap<String, (String, u32, Option<u32>)> = BTreeMap::new();
+        for (tap, idx) in taps() {
+            let Some(id) = by_tap.get(&tap) else { continue };
+            if !Path::new(&pin_path(&tap, idx, "sent")).exists() {
+                continue;
+            }
+            tap_owner.insert(idx, id.clone());
+            let m = meters.entry(id.clone()).or_default();
+            if m.live_ifindex != Some(idx) {
+                if m.live_ifindex.is_some() {
+                    // The old tap's final counts arrive through `gone`; until then keep it out.
+                    m.live_net = Net::default();
+                }
+                m.live_ifindex = Some(idx);
+                m.live_seed = seeds.get(&idx).map(|s| Net::default().with(s.sent, s.recv)).unwrap_or_default();
+                m.awake_since = Some(Instant::now());
+                m.samples.clear();
+            }
+            if let (Ok(s), Ok(r)) = (&sent, &recv) {
+                let (cs, cr) = (sum(s, idx), sum(r, idx));
+                m.live_net = m.live_seed.with(cs, cr);
+            }
+            let pid = vmms.get(&tap).copied();
+            if m.live_pid != pid {
+                if m.live_pid.is_some() {
+                    m.cpu_done += m.live_cpu;
+                }
+                m.live_pid = pid;
+                m.live_cpu = cpu::Cpu::default();
+            }
+            if let Some(c) = pid.and_then(cpu::read) {
+                m.live_cpu = c;
+            }
+            rows_tap.insert(id.clone(), (tap, idx, pid));
+        }
+        // A VMM that ended without its tap being seen again (hibernate): close it out.
+        for (id, m) in meters.iter_mut() {
+            if !rows_tap.contains_key(id) {
+                if let Some(p) = m.live_pid {
+                    if fs::read_to_string(format!("/proc/{p}/comm")).map(|c| c.trim() != "virtax-vmm").unwrap_or(true) {
+                        m.cpu_done += m.live_cpu;
+                        m.live_cpu = cpu::Cpu::default();
+                        m.live_pid = None;
+                    }
+                }
+                m.awake_since = None;
+            }
+        }
+
+        // Idle detector and rows.
+        let now_i = Instant::now();
+        let now_t = ledger::now();
+        let idle_window = Duration::from_secs(cfg.idle_after_secs);
+        let mut rows = Vec::new();
+        let ids: BTreeSet<String> = machines.keys().cloned().chain(rows_tap.keys().cloned()).collect();
+        for id in ids {
+            let m = meters.entry(id.clone()).or_default();
+            let net = m.net_done.plus(m.live_net);
+            let mut cpu = m.cpu_done;
+            cpu += m.live_cpu;
+            let info = machines.get(&id);
+            let phase = info.map(|i| i.phase.clone()).or_else(|| ledger.last_phase(&id).map(str::to_string)).unwrap_or_default();
+            let opted = match (&sel, info) {
+                (Some((k, v)), Some(i)) => i.labels.get(k) == Some(v),
+                _ => false,
+            };
+            let mut idle_secs = 0.0;
+            if let Some(since) = m.awake_since {
+                m.samples.push_back((now_i, net.total_bytes()));
+                while m.samples.len() > 2 && now_i.duration_since(m.samples[1].0) >= idle_window {
+                    m.samples.pop_front();
+                }
+                // Idle for as long as the bytes have stayed within the threshold.
+                let last = net.total_bytes();
+                if let Some(&(t0, _)) = m.samples.iter().find(|(_, b)| last - b <= cfg.idle_threshold_bytes) {
+                    idle_secs = now_i.duration_since(t0.max(since)).as_secs_f64();
+                }
+                let quiet = m.samples.front().is_some_and(|(t, b)| now_i.duration_since(*t) >= idle_window && last - b <= cfg.idle_threshold_bytes);
+                if opted && quiet && phase == "running" && !m.hibernate_asked && now_i.duration_since(since) >= idle_window {
+                    m.hibernate_asked = true;
+                    let reason = format!("no more than {} bytes in {} s", cfg.idle_threshold_bytes, cfg.idle_after_secs);
+                    eprintln!("tallyd: {id} is idle ({reason}): hibernating");
+                    let _ = ledger.action(&id, "hibernate", &reason);
+                    let (c, tx, id2) = (cfg.clone(), hib_tx.clone(), id.clone());
+                    std::thread::spawn(move || {
+                        let r = vx::hibernate(&c, &id2);
+                        let _ = tx.send((id2, r));
+                    });
+                }
+            }
+            let (tap, idx, pid) = rows_tap.get(&id).cloned().map_or((None, None, None), |(t, i, p)| (Some(t), Some(i), p));
+            rows.push(json!({
+                "machine_id": id, "name": info.map(|i| i.name.clone()), "phase": phase,
+                "tap": tap, "ifindex": idx, "vmm_pid": pid,
+                "sent_bytes": net.sb, "sent_packets": net.sp, "recv_bytes": net.rb, "recv_packets": net.rp,
+                "cpu_vmm_us": cpu.vmm_us, "cpu_vcpu_us": cpu.vcpu_us, "cpu_vcpu_sched_us": cpu.vcpu_sched_us,
+                "running_secs": (ledger.running_secs(&id, now_t) * 1000.0).round() / 1000.0,
+                "idle_secs": (idle_secs * 10.0).round() / 10.0,
+                "sleep_opt_in": opted,
+                "tap_sent_bytes": m.live_net.sb, "tap_recv_bytes": m.live_net.rb,
+            }));
+        }
+        let line = json!({ "time": now_t, "machines": rows }).to_string();
         println!("{line}");
         let tmp = format!("{RUN_DIR}/stats.json.tmp");
         fs::write(&tmp, &line)?;
         fs::rename(&tmp, format!("{RUN_DIR}/stats.json"))?;
+        if let Err(e) = save_meters(&cfg, &meters) {
+            eprintln!("tallyd: save meters: {e:#}");
+        }
     }
+}
+
+/// When this Linux instance started (PID 1's start), in unix seconds. Under WSL
+/// the kernel outlives instance restarts, so the kernel's boot time is not it.
+fn instance_start() -> Option<f64> {
+    let stat = fs::read_to_string("/proc/1/stat").ok()?;
+    let rest = &stat[stat.rfind(')')? + 2..];
+    let start_ticks: f64 = rest.split_whitespace().nth(19)?.parse().ok()?;
+    let btime: f64 = fs::read_to_string("/proc/stat").ok()?.lines().find_map(|l| l.strip_prefix("btime "))?.trim().parse().ok()?;
+    let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) } as f64;
+    Some(btime + start_ticks / hz)
 }
 
 fn detach() -> Result<()> {

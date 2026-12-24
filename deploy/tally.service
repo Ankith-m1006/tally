@@ -1,0 +1,16 @@
+[Unit]
+Description=Tally: per-machine meter for virtax
+After=virtax-worker.service network-online.target
+Wants=virtax-worker.service
+
+[Service]
+ExecStart=/usr/local/bin/tallyd run
+Restart=always
+RestartSec=2
+# tallyd re-attaches to every tap on start: pins under /sys/fs/bpf/tally
+# do not survive a WSL instance restart.
+StandardOutput=null
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

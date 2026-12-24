@@ -1,0 +1,16 @@
+# /etc/tally/tally.toml
+# A machine counts as idle when it moves no more than idle_threshold_bytes
+# (sent + received together) in idle_after_secs. The threshold covers keepalive
+# noise: an idle nginx guest showed one 70-byte frame in 120 s, and ARP frames
+# are 42 bytes. 512 bytes allows several of those in a window, but less than one
+# HTTP request (about 400 bytes) plus its reply.
+idle_after_secs = 60
+idle_threshold_bytes = 512
+# Only machines with this label are ever hibernated.
+sleep_label = "tally.sleep=yes"
+vx = "/home/ankit/virtax/vx"
+api = "172.22.61.39"
+# The operator key from the virtax install (root-only). A dedicated key needs
+# `vx key create`, which the API allows only for a person signed in with vx login.
+api_key_file = "/home/ankit/virtax/.virtax-state/api-key"
+state_dir = "/var/lib/tally"

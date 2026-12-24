@@ -46,7 +46,9 @@ TA=$(tap_of "$MA"); TB=$(tap_of "$MB"); IPA=$(ip_of "$MA"); IPB=$(ip_of "$MB")
 echo "A: $MA tap $TA ip $IPA"
 echo "B: $MB tap $TB ip $IPB"
 
-"$TALLYD" attach || exit 1
+# With tally.service running, tallyd already attaches every tap; never detach it.
+SERVICE=0; systemctl is-active -q tally 2>/dev/null && SERVICE=1
+if [ $SERVICE = 1 ]; then sleep 2; else "$TALLYD" attach || exit 1; fi
 
 # --- one snapshot: tally counters and sysfs counters for both taps ----------
 snap() {
@@ -105,7 +107,7 @@ done
 if [ "$KEEP" != 1 ]; then
   for m in "$MA" "$MB"; do ./vx machine stop "$m" >/dev/null; ./vx machine wait "$m" stopped >/dev/null; vx machine remove "$m" --disks all; done
   vx network remove "$NET"
-  "$TALLYD" detach
+  [ $SERVICE = 1 ] || "$TALLYD" detach
 fi
 echo; [ $FAIL = 0 ] && echo "tally-test: ALL PASS" || echo "tally-test: SOME FAILED"
 exit $FAIL

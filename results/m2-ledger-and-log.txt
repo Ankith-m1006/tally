@@ -1,0 +1,64 @@
+# ledger at 2026-12-24T06:25:58Z
+{"from":null,"machine_id":"mch_0459758781d3e388c247","source":"observed","time":"2026-12-24T06:12:49.976529Z","to":"running","ts":1798092769.9765294}
+{"action":"hibernate","machine_id":"mch_0459758781d3e388c247","reason":"no more than 512 bytes in 60 s","source":"tally","time":"2026-12-24T06:14:35.963847Z","ts":1798092875.9638474}
+{"at":570,"from":"running","machine_id":"mch_0459758781d3e388c247","source":"cluster","time":"2026-12-24T06:14:36.381086961Z","to":"hibernated","ts":1798092876.381087}
+{"at":577,"from":"hibernated","machine_id":"mch_0459758781d3e388c247","source":"cluster","time":"2026-12-24T06:14:42.511886390Z","to":"running","ts":1798092882.5118864}
+{"action":"hibernate","machine_id":"mch_0459758781d3e388c247","reason":"no more than 512 bytes in 60 s","source":"tally","time":"2026-12-24T06:15:43.958538Z","ts":1798092943.9585383}
+{"at":591,"from":"running","machine_id":"mch_0459758781d3e388c247","source":"cluster","time":"2026-12-24T06:15:46.163927174Z","to":"hibernated","ts":1798092946.163927}
+{"at":597,"from":"hibernated","machine_id":"mch_0459758781d3e388c247","source":"cluster","time":"2026-12-24T06:15:51.243224194Z","to":"running","ts":1798092951.2432241}
+{"action":"hibernate","machine_id":"mch_0459758781d3e388c247","reason":"no more than 512 bytes in 60 s","source":"tally","time":"2026-12-24T06:16:54.958600Z","ts":1798093014.9586}
+{"at":621,"from":"running","machine_id":"mch_0459758781d3e388c247","source":"cluster","time":"2026-12-24T06:16:55.325178513Z","to":"hibernated","ts":1798093015.3251786}
+{"at":627,"from":"hibernated","machine_id":"mch_0459758781d3e388c247","source":"cluster","time":"2026-12-24T06:18:17.499625312Z","to":"running","ts":1798093097.4996252}
+{"action":"hibernate","machine_id":"mch_0459758781d3e388c247","reason":"no more than 512 bytes in 60 s","source":"tally","time":"2026-12-24T06:20:07.486925Z","ts":1798093207.4869246}
+{"at":658,"from":"running","machine_id":"mch_0459758781d3e388c247","source":"cluster","time":"2026-12-24T06:20:08.018598163Z","to":"hibernated","ts":1798093208.018598}
+{"at":670,"from":"stopped","machine_id":"mch_aa61f276198964c421c9","source":"cluster","time":"2026-12-24T06:21:02.781864603Z","to":"running","ts":1798093262.7818646}
+{"at":678,"from":"stopped","machine_id":"mch_b2c83145d62ee8068b02","source":"cluster","time":"2026-12-24T06:21:09.293331842Z","to":"running","ts":1798093269.2933319}
+{"at":684,"from":"running","machine_id":"mch_aa61f276198964c421c9","source":"cluster","time":"2026-12-24T06:21:39.296569118Z","to":"stopped","ts":1798093299.296569}
+{"at":691,"from":"running","machine_id":"mch_b2c83145d62ee8068b02","source":"cluster","time":"2026-12-24T06:21:49.689545888Z","to":"stopped","ts":1798093309.6895459}
+{"at":704,"from":"hibernated","machine_id":"mch_0459758781d3e388c247","source":"cluster","time":"2026-12-24T06:23:54.110210943Z","to":"running","ts":1798093434.110211}
+{"from":"running","machine_id":"mch_0459758781d3e388c247","source":"node","time":"2026-12-24T06:24:01.900554Z","to":"down","ts":1798093441.900554}
+{"from":"down","machine_id":"mch_0459758781d3e388c247","source":"node","time":"2026-12-24T06:24:40.378889Z","to":"running","ts":1798093480.3788893}
+
+# tallyd status
+{"machines":[{"cpu_vcpu_sched_us":15627726,"cpu_vcpu_us":15550000,"cpu_vmm_us":16930000,"idle_secs":61.0,"ifindex":9,"machine_id":"mch_0459758781d3e388c247","name":"web","phase":"running","recv_bytes":2724,"recv_packets":30,"running_secs":429.46,"sent_bytes":8204,"sent_packets":50,"sleep_opt_in":false,"tap":"virtax-x7d7ba38","tap_recv_bytes":0,"tap_sent_bytes":976,"vmm_pid":667}],"time":1798093557.3909175}
+# tallyd log (this boot, not the per-second lines)
+2026-12-24T06:18:42+00:00 ankith systemd[1]: tally.service: Deactivated successfully.
+2026-12-24T06:18:42+00:00 ankith systemd[1]: Stopped tally.service - Tally: per-machine meter for virtax.
+2026-12-24T06:18:42+00:00 ankith systemd[1]: Started tally.service - Tally: per-machine meter for virtax.
+2026-12-24T06:18:42+00:00 ankith tallyd[3384]: tallyd: started; idle_after_secs=60 idle_threshold_bytes=512 sleep_label=tally.sleep=yes ledger resumes after Some(627)
+2026-12-24T06:18:49+00:00 ankith systemd[1]: Stopping tally.service - Tally: per-machine meter for virtax...
+2026-12-24T06:18:49+00:00 ankith systemd[1]: tally.service: Deactivated successfully.
+2026-12-24T06:18:49+00:00 ankith systemd[1]: Stopped tally.service - Tally: per-machine meter for virtax.
+-- Boot 8d451b53d3ff43c69e06e1df06b1aae3 --
+2026-12-24T06:19:01+00:00 ankith systemd[1]: Started tally.service - Tally: per-machine meter for virtax.
+2026-12-24T06:19:01+00:00 ankith tallyd[466]: tallyd: started; idle_after_secs=60 idle_threshold_bytes=512 sleep_label=tally.sleep=yes ledger resumes after Some(627)
+2026-12-24T06:19:04+00:00 ankith tallyd[466]: tallyd: attached to virtax-x7d7ba38 (ifindex 9); before attach it had sent 0 B and received 0 B
+2026-12-24T06:20:07+00:00 ankith tallyd[466]: tallyd: mch_0459758781d3e388c247 is idle (no more than 512 bytes in 60 s): hibernating
+2026-12-24T06:20:07+00:00 ankith tallyd[466]: tallyd: tap virtax-x7d7ba38 (ifindex 9) is gone: final sent 906 B, recv 0 B
+2026-12-24T06:20:08+00:00 ankith tallyd[466]: tallyd: mch_0459758781d3e388c247 hibernated
+2026-12-24T06:20:47+00:00 ankith systemd[1]: Stopping tally.service - Tally: per-machine meter for virtax...
+2026-12-24T06:20:47+00:00 ankith systemd[1]: tally.service: Deactivated successfully.
+2026-12-24T06:20:47+00:00 ankith systemd[1]: Stopped tally.service - Tally: per-machine meter for virtax.
+2026-12-24T06:20:48+00:00 ankith systemd[1]: Started tally.service - Tally: per-machine meter for virtax.
+2026-12-24T06:20:48+00:00 ankith tallyd[1051]: tallyd: started; idle_after_secs=60 idle_threshold_bytes=512 sleep_label=tally.sleep=yes ledger resumes after Some(658)
+2026-12-24T06:21:01+00:00 ankith tallyd[1051]: tallyd: attached to virtax-x34a032c (ifindex 10); before attach it had sent 0 B and received 0 B
+2026-12-24T06:21:08+00:00 ankith tallyd[1051]: tallyd: attached to virtax-x90354fa (ifindex 11); before attach it had sent 0 B and received 0 B
+2026-12-24T06:21:39+00:00 ankith tallyd[1051]: tallyd: tap virtax-x34a032c (ifindex 10) is gone: final sent 1068928 B, recv 1068022 B
+2026-12-24T06:21:49+00:00 ankith tallyd[1051]: tallyd: tap virtax-x90354fa (ifindex 11) is gone: final sent 1068928 B, recv 1068022 B
+2026-12-24T06:22:13+00:00 ankith systemd[1]: Stopping tally.service - Tally: per-machine meter for virtax...
+2026-12-24T06:22:13+00:00 ankith systemd[1]: tally.service: Deactivated successfully.
+2026-12-24T06:22:13+00:00 ankith systemd[1]: Stopped tally.service - Tally: per-machine meter for virtax.
+2026-12-24T06:22:13+00:00 ankith systemd[1]: Started tally.service - Tally: per-machine meter for virtax.
+2026-12-24T06:22:13+00:00 ankith tallyd[1558]: tallyd: started; idle_after_secs=60 idle_threshold_bytes=512 sleep_label=tally.sleep=yes ledger resumes after Some(691)
+-- Boot a69e0a747ec24648a9e0e81258875658 --
+2026-12-24T06:22:58+00:00 ankith systemd[1]: Started tally.service - Tally: per-machine meter for virtax.
+2026-12-24T06:22:58+00:00 ankith tallyd[461]: tallyd: started; idle_after_secs=60 idle_threshold_bytes=512 sleep_label=tally.sleep=yes ledger resumes after Some(691)
+2026-12-24T06:23:53+00:00 ankith tallyd[461]: tallyd: attached to virtax-x7d7ba38 (ifindex 9); before attach it had sent 0 B and received 0 B
+2026-12-24T06:24:02+00:00 ankith systemd[1]: Stopping tally.service - Tally: per-machine meter for virtax...
+2026-12-24T06:24:02+00:00 ankith systemd[1]: tally.service: Deactivated successfully.
+2026-12-24T06:24:02+00:00 ankith systemd[1]: Stopped tally.service - Tally: per-machine meter for virtax.
+-- Boot dc63470eacd54924852eb39fac27cb26 --
+2026-12-24T06:24:40+00:00 ankith systemd[1]: Started tally.service - Tally: per-machine meter for virtax.
+2026-12-24T06:24:40+00:00 ankith tallyd[465]: tallyd: node was down 34.0 s; mch_0459758781d3e388c247 not billed for it
+2026-12-24T06:24:40+00:00 ankith tallyd[465]: tallyd: started; idle_after_secs=60 idle_threshold_bytes=512 sleep_label=tally.sleep=yes ledger resumes after Some(704)
+2026-12-24T06:24:43+00:00 ankith tallyd[465]: tallyd: attached to virtax-x7d7ba38 (ifindex 9); before attach it had sent 0 B and received 0 B
