@@ -1,0 +1,106 @@
+#!/usr/bin/env bash
+# cost-of-metering: the same machines and commands with Tally attached and
+# detached, alternating, ROUNDS rounds each (order swapped every round).
+#
+#   throughput  cm-a -> cm-b, 1 GiB over one TCP connection (rr tx / rr rx), MB/s
+#   latency     cm-a -> web (nginx), 10 000 sequential keep-alive GETs (rr http), µs
+#   BPF cost    one extra attached run with kernel.bpf_stats_enabled=1:
+#               run_time_ns / run_cnt of tally_sent and tally_recv (stats are off
+#               during the timed rounds, because they add their own cost)
+#
+# Needs root, tally.service, the nginx machine "web" on tally-net, ~/virtax.
+set -u
+ROUNDS=${ROUNDS:-7}
+BYTES=${BYTES:-1073741824}
+REQS=${REQS:-10000}
+OUT=${OUT:-/home/ankit/tally/results/cost-of-metering-$(date -u +%Y%m%d-%H%M).txt}
+HERE=$(cd "$(dirname "$0")" && pwd)
+BPFTOOL=/home/ankit/kernel/linux-6.18.71/tools/bpf/bpftool/bpftool
+cd /home/ankit/virtax
+export VIRTAX_API_KEY="$(cat .virtax-state/api-key)" VIRTAX_API=172.22.61.39
+id_of() { ./vx "$1" list --json | python3 -I -c "import sys,json;d=json.load(sys.stdin);d=next(v for v in d.values() if isinstance(v,list));m=[x for x in d if x.get('name')=='$2'];print(m[0]['id'] if m else '')"; }
+ip_of() { ./vx machine list --json | python3 -I -c "import sys,json;m=[m for m in json.load(sys.stdin)['machines'] if m['id']=='$1'][0];print([d for d in m['shape']['devices'] if d['kind']=='net'][0]['address'])"; }
+gx() { timeout "${T:-120}" ./vx machine exec "$1" -- sh -c "$2" 2>&1; }
+exec > >(tee "$OUT") 2>&1
+
+gcc -O2 -static -o /tmp/rr "$HERE/rr.c" || exit 1
+NET=$(id_of network tally-net); WEB=$(id_of machine web)
+[ -n "$WEB" ] || { echo "no machine named web"; exit 1; }
+./vx machine wake $WEB --wait >/dev/null 2>&1
+for n in cm-a cm-b; do
+  [ -n "$(id_of machine $n)" ] && continue
+  ./vx disk from-image docker.io/library/alpine:3.21 --name $n-disk >/dev/null; D=$(id_of disk $n-disk); ./vx disk wait $D >/dev/null
+  ./vx machine create $D --name $n --cpus 1 --memory 256M --net eth0=$NET -- sleep 86400 >/dev/null
+done
+A=$(id_of machine cm-a); B=$(id_of machine cm-b)
+./vx machine wait $A running >/dev/null 2>&1; ./vx machine wait $B running >/dev/null 2>&1; sleep 3
+for M in $A $B; do ./vx machine exec $M --input -- sh -c 'cat > /root/rr && chmod +x /root/rr' < /tmp/rr; done
+BIP=$(ip_of $B); WIP=$(ip_of $WEB)
+echo "cost of metering, $(date -u +%FT%TZ), $(uname -r), $(nproc) host CPUs"
+echo "cm-a=$A  cm-b=$B ($BIP)  web=$WEB ($WIP), each 1 vCPU / 256 MiB, all on tally-net"
+
+links() { $BPFTOOL net 2>/dev/null | grep -c 'tally_'; }
+tally_on() {
+  systemctl start tally; for _ in $(seq 30); do [ "$(links)" -ge 6 ] && break; sleep 0.5; done
+  sleep ${SETTLE:-10}; echo "    [tally attached: $(links) tally links; settled ${SETTLE:-10} s]"
+}
+tally_off() { systemctl stop tally; tallyd detach 2>/dev/null; sleep ${SETTLE:-10}; echo "    [tally detached: $(links) tally links; settled ${SETTLE:-10} s]"; }
+
+thr() {
+  gx $B "killall rr 2>/dev/null; rm -f /root/rx.out; nohup /root/rr rx 9100 > /root/rx.out 2>&1 </dev/null & echo" >/dev/null
+  sleep 1; T=300 gx $A "/root/rr tx $BIP 9100 $BYTES" >/dev/null; sleep 1
+  gx $B "cat /root/rx.out" | awk '/MBps/{print $6}'
+}
+lat() { T=300 gx $A "/root/rr http $WIP 80 $REQS"; }
+
+declare -A R
+echo "warm-up run (not counted)"; thr >/dev/null; lat >/dev/null
+for i in $(seq $ROUNDS); do
+  if [ $((i % 2)) = 1 ]; then order="on off"; else order="off on"; fi
+  for mode in $order; do
+    [ $mode = on ] && tally_on || tally_off
+    t=$(thr); l=$(lat)
+    echo "round $i tally=$mode  throughput ${t} MB/s  latency: $l"
+    R[$mode-thr]+="$t "; R[$mode-lat]+="$(echo "$l" | awk '{print $4","$8}') "
+  done
+done
+
+echo; echo "BPF cost: one attached run with kernel.bpf_stats_enabled=1"
+tally_on
+OLD=$(sysctl -n kernel.bpf_stats_enabled)
+snap() { $BPFTOOL prog show --json | python3 -I -c "
+import sys,json
+s={}
+for p in json.load(sys.stdin):
+    if p.get('name') in ('tally_sent','tally_recv'):
+        a=s.setdefault(p['name'],[0,0]); a[0]+=p.get('run_time_ns',0); a[1]+=p.get('run_cnt',0)
+print(json.dumps(s))"; }
+sysctl -qw kernel.bpf_stats_enabled=1
+S0=$(snap); t=$(thr); l=$(lat); S1=$(snap)
+sysctl -qw kernel.bpf_stats_enabled=$OLD
+echo "  (stats on) throughput $t MB/s, latency: $l"
+echo "  kernel.bpf_stats_enabled set back to $(sysctl -n kernel.bpf_stats_enabled)"
+
+python3 -I - "${R[on-thr]}" "${R[off-thr]}" "${R[on-lat]}" "${R[off-lat]}" "$S0" "$S1" <<'EOF'
+import sys, json, statistics as st
+def nr(xs, q):  # nearest-rank percentile
+    xs = sorted(xs); k = max(1, -(-len(xs) * q // 1)); return xs[int(k) - 1]
+on_t, off_t = [list(map(float, a.split())) for a in sys.argv[1:3]]
+on_l, off_l = [[tuple(map(float, x.split(','))) for x in a.split()] for a in sys.argv[3:5]]
+s0, s1 = json.loads(sys.argv[5]), json.loads(sys.argv[6])
+print("\n=== cost of metering (median and p95 over %d runs; p95 by nearest rank; with 7 runs that is the worst run) ===" % len(on_t))
+print(f"{'':34}{'attached':>14}{'detached':>14}{'change':>10}")
+def row(name, a, b, worse_if_lower):
+    ma, mb = st.median(a), st.median(b)
+    pa = nr(a, .05) if worse_if_lower else nr(a, .95); pb = nr(b, .05) if worse_if_lower else nr(b, .95)
+    print(f"{name+' median':34}{ma:>14.1f}{mb:>14.1f}{(ma-mb)/mb*100:>+9.2f}%")
+    print(f"{name+(' p5 (worst)' if worse_if_lower else ' p95'):34}{pa:>14.1f}{pb:>14.1f}{(pa-pb)/pb*100:>+9.2f}%")
+row("throughput MB/s", on_t, off_t, True)
+row("latency p50 µs", [x[0] for x in on_l], [x[0] for x in off_l], False)
+row("latency p99 µs", [x[1] for x in on_l], [x[1] for x in off_l], False)
+print("\nBPF run time per packet (bpf_stats, the extra run):")
+for k in ("tally_sent", "tally_recv"):
+    ns = s1.get(k, [0, 0])[0] - s0.get(k, [0, 0])[0]; n = s1.get(k, [0, 0])[1] - s0.get(k, [0, 0])[1]
+    print(f"  {k}: {n} runs, {ns} ns, {ns / n if n else 0:.1f} ns per packet")
+EOF
+echo "results in $OUT"

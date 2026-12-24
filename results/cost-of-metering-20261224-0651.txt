@@ -1,0 +1,50 @@
+cost of metering, 2026-12-24T06:51:11Z, 6.18.71-virtax-wsl2, 8 host CPUs
+cm-a=mch_ec159c0897595cd99814  cm-b=mch_f14b06a4b665a289508e (10.64.0.4)  web=mch_0459758781d3e388c247 (10.64.0.2), each 1 vCPU / 256 MiB, all on tally-net
+warm-up run (not counted)
+    [tally attached: 6 tally links; settled 10 s]
+round 1 tally=on  throughput 3061.5 MB/s  latency: requests 10000 p50 132.2 p90 174.7 p99 417.1 p999 1324.5 max 2140.3 mean 147.4 us reconnects 9
+    [tally detached: 0 tally links; settled 10 s]
+round 1 tally=off  throughput 3493.2 MB/s  latency: requests 10000 p50 128.4 p90 169.0 p99 448.4 p999 1276.1 max 2555.2 mean 145.1 us reconnects 9
+    [tally detached: 0 tally links; settled 10 s]
+round 2 tally=off  throughput 2653.9 MB/s  latency: requests 10000 p50 133.9 p90 180.3 p99 464.0 p999 1432.4 max 3193.9 mean 150.7 us reconnects 9
+    [tally attached: 6 tally links; settled 10 s]
+round 2 tally=on  throughput 3267.7 MB/s  latency: requests 10000 p50 131.1 p90 170.5 p99 409.8 p999 1366.2 max 3259.6 mean 146.2 us reconnects 9
+    [tally attached: 6 tally links; settled 10 s]
+round 3 tally=on  throughput 2691.9 MB/s  latency: requests 10000 p50 134.8 p90 184.2 p99 499.5 p999 1454.3 max 2441.4 mean 153.3 us reconnects 9
+    [tally detached: 0 tally links; settled 10 s]
+round 3 tally=off  throughput 3636.5 MB/s  latency: requests 10000 p50 134.1 p90 180.4 p99 406.0 p999 1275.6 max 3002.3 mean 149.2 us reconnects 9
+    [tally detached: 0 tally links; settled 10 s]
+round 4 tally=off  throughput 3335.3 MB/s  latency: requests 10000 p50 155.7 p90 214.9 p99 526.6 p999 1365.8 max 2554.2 mean 174.9 us reconnects 9
+    [tally attached: 6 tally links; settled 10 s]
+round 4 tally=on  throughput 3735.3 MB/s  latency: requests 10000 p50 133.0 p90 178.4 p99 433.5 p999 1444.4 max 3376.0 mean 149.3 us reconnects 9
+    [tally attached: 6 tally links; settled 10 s]
+round 5 tally=on  throughput 3452.6 MB/s  latency: requests 10000 p50 157.0 p90 214.2 p99 509.5 p999 1949.1 max 8607.2 mean 179.2 us reconnects 9
+    [tally detached: 0 tally links; settled 10 s]
+round 5 tally=off  throughput 3633.5 MB/s  latency: requests 10000 p50 131.3 p90 173.4 p99 442.1 p999 1434.8 max 2030.8 mean 147.4 us reconnects 9
+    [tally detached: 0 tally links; settled 10 s]
+round 6 tally=off  throughput 3142.0 MB/s  latency: requests 10000 p50 136.0 p90 182.2 p99 439.2 p999 1147.5 max 2930.1 mean 151.5 us reconnects 9
+    [tally attached: 6 tally links; settled 10 s]
+round 6 tally=on  throughput 3432.2 MB/s  latency: requests 10000 p50 132.9 p90 177.7 p99 455.0 p999 1338.6 max 3032.6 mean 148.6 us reconnects 9
+    [tally attached: 6 tally links; settled 10 s]
+round 7 tally=on  throughput 3267.7 MB/s  latency: requests 10000 p50 135.0 p90 185.1 p99 465.3 p999 1306.8 max 4217.0 mean 152.8 us reconnects 9
+    [tally detached: 0 tally links; settled 10 s]
+round 7 tally=off  throughput 3250.1 MB/s  latency: requests 10000 p50 133.0 p90 175.2 p99 400.4 p999 1270.3 max 2127.7 mean 146.7 us reconnects 9
+
+BPF cost: one attached run with kernel.bpf_stats_enabled=1
+    [tally attached: 6 tally links; settled 10 s]
+  (stats on) throughput 3618.8 MB/s, latency: requests 10000 p50 133.8 p90 173.7 p99 410.1 p999 1276.7 max 1986.7 mean 147.2 us reconnects 9
+  kernel.bpf_stats_enabled set back to 0
+
+=== cost of metering (median and p95 over 7 runs; p95 by nearest rank; with 7 runs that is the worst run) ===
+                                        attached      detached    change
+throughput MB/s median                    3267.7        3335.3    -2.03%
+throughput MB/s p5 (worst)                2691.9        2653.9    +1.43%
+latency p50 µs median                      133.0         133.9    -0.67%
+latency p50 µs p95                         157.0         155.7    +0.83%
+latency p99 µs median                      455.0         442.1    +2.92%
+latency p99 µs p95                         509.5         526.6    -3.25%
+
+BPF run time per packet (bpf_stats, the extra run):
+  tally_sent: 60105 runs, 7276747 ns, 121.1 ns per packet
+  tally_recv: 60105 runs, 3531955 ns, 58.8 ns per packet
+results in /home/ankit/tally/results/cost-of-metering-20261224-0651.txt

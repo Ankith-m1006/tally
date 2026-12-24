@@ -1,0 +1,71 @@
+soak start 2026-12-24T08:03:29Z, duration 1860 s, tallyd pid 19412
+  t+   0 s  Windows free 550 MB  hibernated 6, running 4
+  t+  60 s  Windows free 1077 MB  hibernated 6, running 4
+  t+ 120 s  Windows free 1069 MB  hibernated 6, running 4
+  t+ 180 s  Windows free 762 MB  hibernated 6, running 4
+  t+ 240 s  Windows free 674 MB  hibernated 6, running 4
+  t+ 300 s  Windows free 783 MB  hibernated 6, running 4
+  t+ 360 s  Windows free 766 MB  hibernated 6, running 4
+  t+ 420 s  Windows free 1036 MB  hibernated 6, running 4
+  t+ 480 s  Windows free 1125 MB  hibernated 6, running 4
+  t+ 540 s  Windows free 1276 MB  hibernated 6, running 4
+  t+ 600 s  Windows free 1274 MB  hibernated 6, running 4
+  t+ 660 s  Windows free 1252 MB  hibernated 6, running 4
+  t+ 720 s  Windows free 1260 MB  hibernated 6, running 4
+  t+ 780 s  Windows free 1252 MB  hibernated 6, running 4
+  t+ 840 s  Windows free 1255 MB  hibernated 6, running 4
+  t+ 900 s  Windows free 1257 MB  hibernated 6, running 4
+  t+ 960 s  Windows free 1263 MB  hibernated 6, running 4
+  t+1020 s  Windows free 1221 MB  hibernated 6, running 4
+  t+1080 s  Windows free 1248 MB  hibernated 6, running 4
+  t+1140 s  Windows free 1240 MB  hibernated 6, running 4
+  t+1200 s  Windows free 1252 MB  hibernated 6, running 4
+  t+1260 s  Windows free 1164 MB  hibernated 6, running 4
+  t+1320 s  Windows free 1122 MB  hibernated 6, running 4
+  t+1380 s  Windows free 1223 MB  hibernated 6, running 4
+  t+1440 s  Windows free 1253 MB  hibernated 6, running 4
+  t+1500 s  Windows free 1247 MB  hibernated 6, running 4
+  t+1560 s  Windows free 1203 MB  hibernated 6, running 4
+  t+1620 s  Windows free 1167 MB  hibernated 6, running 4
+  t+1680 s  Windows free 1193 MB  hibernated 6, running 4
+  t+1740 s  Windows free 1210 MB  hibernated 6, running 4
+  t+1800 s  Windows free 1197 MB  hibernated 6, running 4
+
+lowest Windows free memory seen: 550 MB (the RAM guard acts below 450 MB)
+
+=== traffic: Tally total delta vs the sum of sysfs deltas over all of each machine's taps (1870 s) ===
+machine    taps    tally sent      sysfs rx    tally recv      sysfs tx  result
+cm-a          1    3674423326    3674423326       1049174       1049174  PASS
+cm-b          1       1049174       1049174    3674423326    3674423326  PASS
+idle-1        0             0             0             0             0  PASS
+idle-2        0             0             0             0             0  PASS
+idle-3        0             0             0             0             0  PASS
+idle-4        0             0             0             0             0  PASS
+idle-5        0             0             0             0             0  PASS
+idle-6        0             0             0             0             0  PASS
+web           1             0             0          7770             0  FAIL (diff +0 / +7770)
+web2          1             0             0          7770             0  FAIL (diff +0 / +7770)
+
+=== ledger ===
+  4557 lines, 159 cluster events, duplicate positions: none
+  chain gaps (a 'from' that is not the previous 'to') in the soak: none
+  lines in the window: tally:hibernate 2135, tally:hibernate-failed 2135
+
+  phases over the window, per machine (wall 1870.004 s):
+  machine      running s  hibernated s   other s       sum s  sum vs wall
+  cm-a          1870.004         0.000     0.000    1870.004  equal
+  cm-b          1870.004         0.000     0.000    1870.004  equal
+  idle-1           0.000      1870.004     0.000    1870.004  equal
+  idle-2           0.000      1870.004     0.000    1870.004  equal
+  idle-3           0.000      1870.004     0.000    1870.004  equal
+  idle-4           0.000      1870.004     0.000    1870.004  equal
+  idle-5           0.000      1870.004     0.000    1870.004  equal
+  idle-6           0.000      1870.004     0.000    1870.004  equal
+  web           1870.004         0.000     0.000    1870.004  equal
+  web2          1870.004         0.000     0.000    1870.004  equal
+
+=== tallyd itself ===
+  CPU 18.90 s over 1870 s = 1.011 % of one core, with 10 machines; RSS 6.6 MiB
+
+RESULT: SOME CHECKS FAILED
+written to results/soak-20261224-0803.txt

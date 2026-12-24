@@ -1,0 +1,335 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Tally: live metering for virtax</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  :root {
+    color-scheme: light;
+    --surface: #ffffff;
+    --plane: #f6f7f9;
+    --ink: #191919;
+    --ink-2: #666666;
+    --grid: #e7e7e7;
+    --axis: #c2c2c2;
+    --ring: rgba(11, 11, 11, 0.10);
+    --good: #0aac23;
+    --good-text: #006c10;
+    --warning: #fbb315;
+    --critical: #dc3c3d;
+    --asleep: #1757ac;
+    --s1: #257de0; --s2: #f47230; --s3: #00b894; --s4: #f2a600;
+    --s5: #ee7fac; --s6: #008a17; --s7: #6a4ce2; --s8: #ec4647;
+    font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--plane); color: var(--ink); font-size: 20px; }
+  .num { font-variant-numeric: tabular-nums; }
+  header {
+    display: flex; align-items: baseline; gap: 24px;
+    padding: 26px 40px 18px; background: var(--surface); border-bottom: 1px solid var(--ring);
+  }
+  header h1 { margin: 0; font-size: 38px; font-weight: 700; letter-spacing: -0.5px; }
+  header .sub { color: var(--ink-2); font-size: 21px; }
+  header .live { margin-left: auto; display: flex; align-items: center; gap: 10px; color: var(--ink-2); font-size: 21px; }
+  .dot { width: 12px; height: 12px; border-radius: 50%; background: var(--good); }
+  .dot.stale { background: var(--critical); }
+  main { display: grid; grid-template-columns: minmax(0, 1fr) 560px; gap: 22px; padding: 20px 40px 24px; }
+  .card { background: var(--surface); border: 1px solid var(--ring); border-radius: 14px; padding: 18px 24px; }
+  .card h2 { margin: 0 0 4px; font-size: 24px; font-weight: 650; }
+  .card .hint { color: var(--ink-2); font-size: 17px; margin-bottom: 14px; }
+  table { width: 100%; border-collapse: collapse; }
+  th { text-align: left; font-size: 16px; font-weight: 600; color: var(--ink-2); padding: 6px 10px 10px; border-bottom: 1px solid var(--axis); white-space: nowrap; }
+  th.r, td.r { text-align: right; }
+  td { white-space: nowrap; padding: 7px 10px; border-bottom: 1px solid var(--grid); vertical-align: middle; font-size: 21px; }
+  tr:last-child td { border-bottom: none; }
+  .who { display: flex; align-items: center; gap: 12px; }
+  .sw { width: 12px; height: 30px; border-radius: 4px; flex: none; }
+  .name { font-weight: 650; font-size: 21px; line-height: 1.15; }
+  .mid { color: var(--ink-2); font-size: 12px; font-family: ui-monospace, Consolas, monospace; }
+  .badge {
+    display: inline-flex; align-items: center; gap: 8px; padding: 3px 12px 3px 9px; border-radius: 999px;
+    font-size: 17px; font-weight: 650; white-space: nowrap; border: 2px solid currentColor;
+  }
+  .badge .ic { width: 12px; height: 12px; border-radius: 50%; background: currentColor; }
+  .b-running { color: var(--good-text); background: #e8f7ea; }
+  .b-asleep { color: var(--asleep); background: #e9f1fc; }
+  .b-asleep .ic { background: transparent; border: 2.5px solid currentColor; }
+  .b-moving { color: #7a5200; background: #fff4d6; }
+  .b-moving .ic { animation: pulse 1s infinite alternate; }
+  .b-down { color: #a61f20; background: #fdeaea; }
+  .b-stopped { color: var(--ink-2); background: #f0f0f0; }
+  @keyframes pulse { from { opacity: 1; } to { opacity: 0.25; } }
+  .spark { position: relative; width: 280px; display: flex; align-items: center; gap: 10px; }
+  .spark svg { display: block; overflow: visible; }
+  .peak { color: var(--ink-2); font-size: 13px; width: 70px; white-space: normal; line-height: 1.2; }
+  .cpu { display: flex; flex-direction: column; align-items: flex-end; gap: 6px; }
+  .meter { width: 90px; height: 6px; border-radius: 3px; background: #cce3fd; overflow: hidden; }
+  .meter i { display: block; height: 100%; background: var(--s1); border-radius: 3px; }
+  .side { display: flex; flex-direction: column; gap: 24px; min-width: 0; }
+  .inv-row { display: grid; grid-template-columns: 12px 1fr auto auto; gap: 14px; align-items: baseline; padding: 5px 0; border-bottom: 1px solid var(--grid); font-size: 20px; }
+  .inv-row .sw { height: 18px; align-self: center; }
+  .inv-row .run { color: var(--ink-2); font-size: 17px; }
+  .inv-row .amt { font-weight: 650; min-width: 120px; text-align: right; }
+  .inv-total { display: flex; justify-content: space-between; align-items: baseline; padding-top: 14px; }
+  .inv-total .big { font-size: 36px; font-weight: 700; }
+  .inv-lines { color: var(--ink-2); font-size: 15px; margin-top: 10px; line-height: 1.5; }
+  .ev { display: grid; grid-template-columns: 90px 12px 1fr; gap: 12px; align-items: baseline; padding: 6px 0; border-bottom: 1px solid var(--grid); font-size: 18px; }
+  .ev:last-child { border-bottom: none; }
+  .ev .t { color: var(--ink-2); font-size: 17px; }
+  .ev .sw { height: 16px; align-self: center; }
+  .ev .who2 { font-weight: 650; }
+  .ev .src { color: var(--ink-2); font-size: 15px; }
+  .legend { display: flex; gap: 20px; align-items: center; color: var(--ink-2); font-size: 16px; }
+  .legend svg { vertical-align: middle; margin-right: 6px; }
+  #tip {
+    position: fixed; pointer-events: none; display: none; background: var(--ink); color: #fff; font-size: 16px;
+    padding: 8px 12px; border-radius: 8px; line-height: 1.4; z-index: 9; white-space: nowrap;
+  }
+  .empty { color: var(--ink-2); padding: 30px 0; text-align: center; }
+  .tablebtn { margin-left: auto; font: inherit; font-size: 15px; color: var(--ink-2); background: none; border: 1px solid var(--ring); border-radius: 8px; padding: 4px 10px; cursor: pointer; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Tally</h1>
+  <span class="sub">live metering for virtax: bytes from TCX counters, CPU from /proc, time from the ledger</span>
+  <span class="live"><span class="dot" id="dot"></span><span id="clock" class="num">connecting…</span></span>
+</header>
+<main>
+  <section class="card">
+    <div style="display:flex;align-items:baseline;gap:18px">
+      <h2>Machines</h2>
+      <div class="legend">
+        <span><svg width="30" height="8"><line x1="0" y1="4" x2="30" y2="4" stroke="#666" stroke-width="2.5"/></svg>sent</span>
+        <span><svg width="30" height="8"><line x1="0" y1="4" x2="30" y2="4" stroke="#666" stroke-width="2.5" stroke-dasharray="5 4"/></svg>received</span>
+        <span>rate, last 2 minutes</span>
+      </div>
+    </div>
+    <div class="hint">Sorted by name. Each machine keeps its own colour.</div>
+    <table>
+      <thead><tr>
+        <th>Machine</th><th>State</th><th>Traffic</th><th class="r">CPU now</th>
+        <th class="r">Sent</th><th class="r">Received</th><th class="r">CPU used</th><th class="r">Running</th>
+      </tr></thead>
+      <tbody id="rows"><tr><td colspan="8" class="empty">waiting for tallyd…</td></tr></tbody>
+    </table>
+  </section>
+  <div class="side">
+    <section class="card">
+      <h2>Invoice so far</h2>
+      <div class="hint" id="invhint">the same numbers as <code>tally invoice</code></div>
+      <div id="inv"></div>
+    </section>
+    <section class="card">
+      <h2>Events</h2>
+      <div class="hint">from the ledger, newest first, UTC</div>
+      <div id="events"></div>
+    </section>
+  </div>
+</main>
+<div id="tip"></div>
+<script>
+const SLOTS = ['--s1','--s2','--s3','--s4','--s5','--s6','--s7','--s8'];
+// Colour follows the machine: a stable hash of its id, never its row position.
+// Each machine keeps one colour: the slot its id hashes to, or the next free one if
+// a machine on screen already has that slot. Kept in localStorage, so a colour
+// never moves to another machine when machines come and go.
+const ASSIGNED = (() => { try { return JSON.parse(localStorage.getItem("tally.colours") || "{}"); } catch (e) { return {}; } })();
+function hashSlot(id) {
+  let h = 2166136261;
+  for (const c of id) { h ^= c.charCodeAt(0); h = Math.imul(h, 16777619); }
+  return (h >>> 0) % SLOTS.length;
+}
+function claimColours(ids) {
+  const used = new Set(ids.filter((i) => i in ASSIGNED).map((i) => ASSIGNED[i]));
+  let changed = false;
+  for (const id of [...ids].sort()) {
+    if (id in ASSIGNED) continue;
+    let s = hashSlot(id);
+    for (let k = 0; k < SLOTS.length && used.has(s); k++) s = (s + 1) % SLOTS.length;
+    ASSIGNED[id] = s; used.add(s); changed = true;
+  }
+  if (changed) try { localStorage.setItem("tally.colours", JSON.stringify(ASSIGNED)); } catch (e) {}
+}
+function colorOf(id) {
+  return `var(${SLOTS[id in ASSIGNED ? ASSIGNED[id] : hashSlot(id)]})`;
+}
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+function bytes(n) {
+  if (n < 1000) return `${n} B`;
+  const u = ['kB', 'MB', 'GB', 'TB']; let i = -1;
+  do { n /= 1000; i++; } while (n >= 1000 && i < u.length - 1);
+  return `${n.toFixed(n < 10 ? 2 : 1)} ${u[i]}`;
+}
+const rate = (n) => `${bytes(Math.round(n))}/s`;
+function dur(s) {
+  s = Math.floor(s);
+  if (s < 60) return `${s} s`;
+  if (s < 3600) return `${Math.floor(s / 60)} m ${String(s % 60).padStart(2, '0')} s`;
+  return `${Math.floor(s / 3600)} h ${String(Math.floor(s % 3600 / 60)).padStart(2, '0')} m`;
+}
+const hhmmss = (t) => new Date(t * 1000).toISOString().slice(11, 19);
+function badge(phase) {
+  const p = phase || 'unknown';
+  if (p === 'running') return `<span class="badge b-running"><span class="ic"></span>running</span>`;
+  if (p === 'hibernated') return `<span class="badge b-asleep"><span class="ic"></span>asleep</span>`;
+  if (p === 'down') return `<span class="badge b-down"><span class="ic"></span>down</span>`;
+  if (p === 'stopped') return `<span class="badge b-stopped"><span class="ic"></span>stopped</span>`;
+  const word = /wak|start|resum/.test(p) ? 'waking' : /hibern|stopp|paus/.test(p) ? 'going to sleep' : p;
+  return `<span class="badge b-moving"><span class="ic"></span>${esc(word)}</span>`;
+}
+
+let names = {};
+let series = {}; // id -> [{t, sent, recv}] per-second rates
+
+function buildSeries(history) {
+  const out = {};
+  for (let i = 1; i < history.length; i++) {
+    const a = history[i - 1], b = history[i], dt = b.time - a.time;
+    if (dt <= 0) continue;
+    const prev = Object.fromEntries(a.machines.map((m) => [m.machine_id, m]));
+    for (const m of b.machines) {
+      const p = prev[m.machine_id]; if (!p) continue;
+      (out[m.machine_id] ||= []).push({
+        t: b.time,
+        sent: Math.max(0, m.sent_bytes - p.sent_bytes) / dt,
+        recv: Math.max(0, m.recv_bytes - p.recv_bytes) / dt,
+      });
+    }
+  }
+  return out;
+}
+
+function cpuNow(history, m) {
+  const n = history.length; if (n < 2) return 0;
+  const back = history[Math.max(0, n - 4)];
+  const old = back.machines.find((x) => x.machine_id === m.machine_id); if (!old) return 0;
+  const dt = history[n - 1].time - back.time; const v = m.vcpus || 1;
+  if (dt <= 0) return 0;
+  return Math.max(0, (m.cpu_vcpu_sched_us - old.cpu_vcpu_sched_us) / 1e6 / dt / v * 100);
+}
+
+const W = 200, Hh = 32, WINDOW = 120;
+function sparkSVG(id, pts, now) {
+  const peak = Math.max(1, ...pts.map((p) => Math.max(p.sent, p.recv)));
+  const x = (t) => W - (now - t) / WINDOW * W;
+  const y = (v) => Hh - (v / peak) * (Hh - 4);
+  const path = (k) => pts.filter((p) => now - p.t <= WINDOW).map((p, i) => `${i ? 'L' : 'M'}${x(p.t).toFixed(1)},${y(p[k]).toFixed(1)}`).join('');
+  const c = colorOf(id);
+  return `<svg width="${W}" height="${Hh}" data-id="${esc(id)}">
+    <line x1="0" y1="${Hh}" x2="${W}" y2="${Hh}" stroke="var(--axis)" stroke-width="1"/>
+    <path d="${path('recv')}" fill="none" stroke="${c}" stroke-width="2" stroke-dasharray="5 4" stroke-linejoin="round" opacity="0.8"/>
+    <path d="${path('sent')}" fill="none" stroke="${c}" stroke-width="2.5" stroke-linejoin="round"/>
+    <line class="xh" x1="0" x2="0" y1="0" y2="${Hh}" stroke="var(--ink-2)" stroke-width="1" visibility="hidden"/>
+    <rect x="0" y="-6" width="${W}" height="${Hh + 12}" fill="transparent"/>
+  </svg><div class="peak num">peak<br>${rate(peak)}</div>`;
+}
+
+let lastHistory = [], lastTime = 0, stale = 0;
+async function live() {
+  try {
+    const r = await fetch('/api/live', { cache: 'no-store' });
+    const { history } = await r.json();
+    if (!history.length) return;
+    lastHistory = history;
+    const cur = history[history.length - 1];
+    series = buildSeries(history);
+    const ms = [...cur.machines].sort((a, b) => (a.name || '').localeCompare(b.name || '') || a.machine_id.localeCompare(b.machine_id));
+    names = Object.fromEntries(ms.map((m) => [m.machine_id, m.name || m.machine_id]));
+    claimColours(ms.map((m) => m.machine_id));
+    $('rows').innerHTML = ms.length ? ms.map((m) => {
+      const cpu = cpuNow(history, m);
+      return `<tr>
+        <td><div class="who"><span class="sw" style="background:${colorOf(m.machine_id)}"></span>
+          <div><div class="name">${esc(m.name || '(no name)')}</div><div class="mid">${esc(m.machine_id)}</div></div></div></td>
+        <td>${badge(m.phase)}</td>
+        <td><div class="spark">${sparkSVG(m.machine_id, series[m.machine_id] || [], cur.time)}</div></td>
+        <td class="r"><div class="cpu"><span class="num">${cpu.toFixed(1)} %</span><div class="meter"><i style="width:${Math.min(100, cpu)}%"></i></div></div></td>
+        <td class="r num">${bytes(m.sent_bytes)}</td>
+        <td class="r num">${bytes(m.recv_bytes)}</td>
+        <td class="r num">${(m.cpu_vcpu_sched_us / 1e6).toFixed(2)} s</td>
+        <td class="r num">${dur(m.running_secs)}</td>
+      </tr>`;
+    }).join('') : `<tr><td colspan="8" class="empty">no machines</td></tr>`;
+    $('clock').textContent = `${hhmmss(cur.time)} UTC · ${ms.length} machine${ms.length === 1 ? '' : 's'}`;
+    stale = cur.time === lastTime ? stale + 1 : 0; lastTime = cur.time;
+    $('dot').classList.toggle('stale', stale >= 5);
+  } catch (e) {
+    $('dot').classList.add('stale'); $('clock').textContent = 'tallyd not answering';
+  }
+}
+
+function describe(e) {
+  const who = names[e.machine_id] || `removed ${e.machine_id.slice(0, 9)}…`;
+  if (e.source === 'tally') {
+    if (e.action === 'hibernate') return [who, 'put to sleep by Tally', `idle: ${e.reason}`];
+    return [who, `Tally: ${e.action}`, e.reason || ''];
+  }
+  if (e.source === 'node') return [who, e.to === 'down' ? 'node went down' : 'node back up', 'WSL instance restart'];
+  const f = e.from, t = e.to;
+  if (f === 'hibernated' && t === 'running') return [who, 'woke up', ''];
+  if (t === 'hibernated') return [who, 'hibernated', ''];
+  if (t === 'running' && (f === 'stopped' || !f)) return [who, 'started', e.source === 'observed' ? 'seen by Tally' : ''];
+  if (t === 'stopped') return [who, 'stopped', ''];
+  return [who, `${f || '?'} → ${t}`, e.source];
+}
+
+async function events() {
+  try {
+    const { events } = await (await fetch('/api/events', { cache: 'no-store' })).json();
+    const list = events.slice(-7).reverse();
+    $('events').innerHTML = list.map((e) => {
+      const [who, what, src] = describe(e);
+      return `<div class="ev"><span class="t num">${hhmmss(e.ts)}</span><span class="sw" style="background:${colorOf(e.machine_id)}"></span>
+        <span><span class="who2">${esc(who)}</span> ${esc(what)} <span class="src">${esc(src)}</span></span></div>`;
+    }).join('') || '<div class="empty">no events yet</div>';
+  } catch (e) {}
+}
+
+async function invoice() {
+  try {
+    const inv = await (await fetch('/api/invoice', { cache: 'no-store' })).json();
+    if (inv.error) { $('inv').innerHTML = `<div class="empty">${esc(inv.error)}</div>`; return; }
+    const cur = esc(inv.prices.currency);
+    $('invhint').innerHTML = `the same numbers as <code>tally invoice</code> · <b>${esc(inv.prices.label)}</b>`;
+    const p = inv.prices.per_unit;
+    const priced = [
+      ['cpu_second_used', 'CPU-s used'], ['vcpu_second_running', 'vCPU-s running'],
+      ['gib_memory_second_running', 'GiB-s memory running'], ['gb_sent', 'GB sent'], ['gb_received', 'GB received'],
+    ].filter(([k]) => p[k] && Number(p[k]) !== 0).map(([k, w]) => `${esc(p[k])} per ${w}`);
+    $('inv').innerHTML = inv.machines.map((m) => `
+      <div class="inv-row"><span class="sw" style="background:${colorOf(m.machine_id)}"></span>
+        <span>${esc(m.name || m.machine_id)}</span>
+        <span class="run num">${dur(m.running_us / 1e6)} running</span>
+        <span class="amt num">${esc(m.total)}</span></div>`).join('') +
+      `<div class="inv-total"><span>Total, ${cur}</span><span class="big num">${esc(inv.total)}</span></div>
+       <div class="inv-lines">${priced.join(' · ')}</div>`;
+  } catch (e) {}
+}
+
+// Hover: a crosshair and the rates at that second.
+document.addEventListener('mousemove', (ev) => {
+  const tip = $('tip');
+  const svg = ev.target.closest && ev.target.closest('.spark svg');
+  document.querySelectorAll('.spark .xh').forEach((l) => l.setAttribute('visibility', 'hidden'));
+  if (!svg || !lastHistory.length) { tip.style.display = 'none'; return; }
+  const id = svg.dataset.id, pts = series[id] || [];
+  const box = svg.getBoundingClientRect();
+  const now = lastHistory[lastHistory.length - 1].time;
+  const t = now - (1 - (ev.clientX - box.left) / W) * WINDOW;
+  let best = null; for (const p of pts) if (!best || Math.abs(p.t - t) < Math.abs(best.t - t)) best = p;
+  if (!best) { tip.style.display = 'none'; return; }
+  const xh = svg.querySelector('.xh'); const x = W - (now - best.t) / WINDOW * W;
+  xh.setAttribute('x1', x); xh.setAttribute('x2', x); xh.setAttribute('visibility', 'visible');
+  tip.innerHTML = `<b>${esc(names[id] || id)}</b> at ${hhmmss(best.t)}<br>sent ${rate(best.sent)}<br>received ${rate(best.recv)}`;
+  tip.style.display = 'block'; tip.style.left = `${ev.clientX + 16}px`; tip.style.top = `${ev.clientY + 12}px`;
+});
+
+live(); events(); invoice();
+setInterval(live, 1000); setInterval(events, 2000); setInterval(invoice, 5000);
+</script>
+</body>
+</html>

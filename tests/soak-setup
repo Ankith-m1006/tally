@@ -1,0 +1,54 @@
+#!/usr/bin/env bash
+# soak-setup: the machines for the soak. Adds 128 MiB idle machines one at a time
+# while Windows still has MIN_FREE_MB free (read from the RAM guard's file).
+#
+#   web, web2   nginx behind hosts made with --wakes, opted in to sleep: woken by
+#               requests from Windows during the soak
+#   cm-a, cm-b  busy: cm-a sends 10 MB to cm-b every 5 s; cm-b burns CPU 2 s in 10
+#   idle-N      alpine, opted in, no traffic: asleep after 60 s
+set -u
+MAX_IDLE=${MAX_IDLE:-8}
+MIN_FREE_MB=${MIN_FREE_MB:-750}
+FREE_FILE=${FREE_FILE:-/mnt/c/Users/ankit/AppData/Local/Temp/claude/s/884638378462/scratchpad/ramguard.now}
+cd /home/ankit/virtax
+export VIRTAX_API_KEY="$(cat .virtax-state/api-key)" VIRTAX_API=172.22.61.39
+id_of() { ./vx "$1" list --json | python3 -I -c "import sys,json;d=json.load(sys.stdin);d=next(v for v in d.values() if isinstance(v,list));m=[x for x in d if x.get('name')=='$2'];print(m[0]['id'] if m else '')"; }
+ip_of() { ./vx machine list --json | python3 -I -c "import sys,json;m=[m for m in json.load(sys.stdin)['machines'] if m['id']=='$1'][0];print([d for d in m['shape']['devices'] if d['kind']=='net'][0]['address'])"; }
+gx() { timeout "${T:-60}" ./vx machine exec "$1" -- sh -c "$2" 2>&1; }
+winfree() { sync; echo 1 > /proc/sys/vm/drop_caches; sleep 12; tr -dc 0-9 < "$FREE_FILE"; }
+mk() { # name image memory -- args...
+  local n=$1 img=$2 mem=$3; shift 3
+  [ -n "$(id_of machine $n)" ] && return
+  ./vx disk from-image $img --name $n-disk >/dev/null; local D=$(id_of disk $n-disk); ./vx disk wait $D >/dev/null
+  ./vx machine create $D --name $n --cpus 1 --memory $mem --net eth0=$NET "$@" >/dev/null
+  ./vx machine wait $(id_of machine $n) running >/dev/null 2>&1
+}
+NET=$(id_of network tally-net)
+
+echo "web: opt in"; ./vx machine update $(id_of machine web) --label tally.sleep=yes >/dev/null
+echo "web2: nginx, 128M, host with --wakes"
+mk web2 docker.io/library/nginx:alpine 128M
+W2=$(id_of machine web2); ./vx machine update $W2 --label tally.sleep=yes >/dev/null
+if ! ./vx host list --json | grep -q web2.172-22-61-39.sslip.io; then
+  ./vx host create web2.172-22-61-39.sslip.io --to $W2:80 --wakes >/dev/null
+fi
+./vx host wait web2.172-22-61-39.sslip.io >/dev/null 2>&1 || ./vx host wait $(id_of host web2.172-22-61-39.sslip.io) >/dev/null 2>&1
+
+echo "busy pair: cm-a -> cm-b"
+A=$(id_of machine cm-a); B=$(id_of machine cm-b); BIP=$(ip_of $B)
+gx $B "killall rr 2>/dev/null; nohup sh -c 'while :; do /root/rr rx 9100 >/dev/null; done' >/dev/null 2>&1 </dev/null &
+       nohup sh -c 'while :; do timeout 2 sh -c \"while :; do :; done\"; sleep 8; done' >/dev/null 2>&1 </dev/null & echo ok"
+gx $A "killall rr 2>/dev/null; nohup sh -c 'while :; do /root/rr tx $BIP 9100 10000000; sleep 5; done' >/dev/null 2>&1 </dev/null & echo ok"
+
+for i in $(seq $MAX_IDLE); do
+  f=$(winfree); echo "Windows free after dropping WSL caches: ${f} MB"
+  if [ "${f:-0}" -lt $MIN_FREE_MB ]; then echo "stop adding: below $MIN_FREE_MB MB"; break; fi
+  echo "idle-$i: alpine, 128M, opted in"
+  mk idle-$i docker.io/library/alpine:3.21 128M -- sleep 86400
+  ./vx machine update $(id_of machine idle-$i) --label tally.sleep=yes >/dev/null
+done
+./vx machine list --json | python3 -I -c "
+import sys,json
+ms=json.load(sys.stdin)['machines']
+print(len(ms),'machines:'); [print('  ',m['name'],m['phase'],m['shape']['memory']>>20,'MiB',m.get('labels')) for m in sorted(ms,key=lambda m:m['name'])]"
+echo "Windows free: $(winfree) MB"

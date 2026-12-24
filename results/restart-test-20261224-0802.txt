@@ -1,0 +1,7 @@
+restart tallyd (links stay pinned)
+stop and detach (links gone), traffic while detached, then start
+tallyd: ifindex 17: 7999278 B sent and 36900794320 B received were counted before the links were lost
+tallyd: ifindex 83: 1514 B sent and 3292 B received were counted before the links were lost
+tallyd: ifindex 16: 36949226771 B sent and 349901994 B received were counted before the links were lost
+cm-a over the test: tally sent 200221198 B, sysfs rx 200221198 B; tally recv 26630 B, sysfs tx 26630 B
+RESULT: PASS (equal through a restart and a detach/attach)

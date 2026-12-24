@@ -1,0 +1,145 @@
+#!/usr/bin/env bash
+# soak-run: watch the soak for DURATION seconds, then check Tally against the kernel.
+#
+#   - every tap's own counters (sysfs) are sampled 20 times a second, per machine
+#     and ifindex, so traffic on taps that come and go (hibernate, wake) is seen;
+#   - at the end, for every machine: Tally's total delta == the sum over its taps
+#     of the sysfs deltas;
+#   - the ledger: no duplicate event positions, every machine's chain of cluster
+#     phase changes has no gaps (each "from" is the previous "to"), and running +
+#     hibernated + other phases == the window, per machine;
+#   - tallyd's own CPU and memory over the window.
+set -u
+DURATION=${DURATION:-1860}
+OUT=${OUT:-/home/ankit/tally/results/soak-$(date -u +%Y%m%d-%H%M).txt}
+FREE_FILE=${FREE_FILE:-/mnt/c/Users/ankit/AppData/Local/Temp/claude/s/884638378462/scratchpad/ramguard.now}
+TMP=$(mktemp -d)
+exec > >(tee "$OUT") 2>&1
+
+PID=$(systemctl show -p MainPID --value tally)
+# The busy pair is stopped at both ends, so the start and end readings of Tally
+# and of sysfs are taken with no traffic between them.
+cd /home/ankit/virtax
+export VIRTAX_API_KEY="$(cat .virtax-state/api-key)" VIRTAX_API=172.22.61.39
+id_of() { ./vx machine list --json | python3 -I -c "import sys,json;m=[x for x in json.load(sys.stdin)['machines'] if x['name']=='$1'];print(m[0]['id'] if m else '')"; }
+A=$(id_of cm-a); B=$(id_of cm-b)
+BIP=$(./vx machine list --json | python3 -I -c "import sys,json;m=[m for m in json.load(sys.stdin)['machines'] if m['id']=='$B'][0];print([d for d in m['shape']['devices'] if d['kind']=='net'][0]['address'])")
+gx() { timeout 60 ./vx machine exec "$1" -- sh -c "$2" >/dev/null 2>&1; }
+gen_stop() { gx $A "pkill -f '[w]hile :; do /root/rr tx'; killall rr; true"; }
+gen_start() { gx $A "nohup sh -c 'while :; do /root/rr tx $BIP 9100 10000000; sleep 5; done' >/dev/null 2>&1 </dev/null & echo"; }
+gen_stop; sleep 4
+pstat() { awk '{print $14+$15}' /proc/$PID/stat; }
+echo "soak start $(date -u +%FT%TZ), duration $DURATION s, tallyd pid $PID"
+cp /run/tally/stats.json $TMP/start.json
+T0=$(python3 -I -c "import json;print(json.load(open('$TMP/start.json'))['time'])")
+C0=$(pstat)
+
+python3 -I - "$TMP/stop" "$TMP/sysfs.json" <<'EOF' &
+import json, os, sys, time
+stop, out = sys.argv[1], sys.argv[2]
+first, last, initial = {}, {}, True
+saved = time.time()
+while not os.path.exists(stop):
+    try: held = json.load(open('/var/lib/virtax/worker/held.json'))
+    except Exception: held = {}
+    owner = {t: m for m, h in held.items() for t in h.get('taps', [])}
+    for t in os.listdir('/sys/class/net'):
+        if not t.startswith('virtax-x') or t not in owner: continue
+        try:
+            p = f'/sys/class/net/{t}'
+            idx = int(open(p + '/ifindex').read())
+            rx = int(open(p + '/statistics/rx_bytes').read()); tx = int(open(p + '/statistics/tx_bytes').read())
+        except Exception: continue
+        k = f'{owner[t]} {idx}'
+        # a tap first seen after the start is new: its counters began at zero
+        first.setdefault(k, (rx, tx) if initial else (0, 0)); last[k] = (rx, tx)
+    initial = False
+    if time.time() - saved > 30:  # keep what we have on disk, in case this is stopped
+        json.dump({"first": first, "last": last}, open(out + ".part", "w")); saved = time.time()
+    time.sleep(0.05)
+json.dump({'first': first, 'last': last}, open(out, 'w'))
+EOF
+SAMPLER=$!
+sleep 1; gen_start
+
+# Keep Windows memory free during the soak: drop WSL's page cache every 2 min,
+# and log free memory, machine count and phases once a minute.
+LOWEST=99999
+for ((s = 0; s < DURATION; s += 60)); do
+  [ $((s % 120)) = 0 ] && { sync; echo 1 > /proc/sys/vm/drop_caches; }
+  f=$(tr -dc 0-9 < "$FREE_FILE"); [ -n "$f" ] && [ "$f" -lt $LOWEST ] && LOWEST=$f
+  python3 -I -c "
+import json,collections
+s=json.load(open('/run/tally/stats.json'))
+c=collections.Counter(m['phase'] for m in s['machines'])
+print('  t+%4d s  Windows free %s MB  ' % ($s, '$f') + ', '.join(f'{k} {v}' for k,v in sorted(c.items())))"
+  sleep 60
+done
+gen_stop; sleep 4
+touch $TMP/stop; wait $SAMPLER
+cp /run/tally/stats.json $TMP/end.json
+gen_start
+T1=$(python3 -I -c "import json;print(json.load(open('$TMP/end.json'))['time'])")
+C1=$(pstat)
+RSS=$(awk '/VmRSS/{print $2}' /proc/$PID/status)
+tally invoice --from $T0 --to $T1 --json > $TMP/inv.json
+
+echo; echo "lowest Windows free memory seen: $LOWEST MB (the RAM guard acts below 450 MB)"
+python3 -I - $TMP "$T0" "$T1" "$C0" "$C1" "$RSS" "$(getconf CLK_TCK)" <<'EOF'
+import json, sys, collections
+tmp, t0, t1, c0, c1, rss, hz = sys.argv[1], float(sys.argv[2]), float(sys.argv[3]), int(sys.argv[4]), int(sys.argv[5]), int(sys.argv[6]), int(sys.argv[7])
+start = {m['machine_id']: m for m in json.load(open(f'{tmp}/start.json'))['machines']}
+end = {m['machine_id']: m for m in json.load(open(f'{tmp}/end.json'))['machines']}
+sf = json.load(open(f'{tmp}/sysfs.json'))
+inv = {m['machine_id']: m for m in json.load(open(f'{tmp}/inv.json'))['machines']}
+wall = t1 - t0
+ok = True
+
+print(f"\n=== traffic: Tally total delta vs the sum of sysfs deltas over all of each machine's taps ({wall:.0f} s) ===")
+sys_d = collections.defaultdict(lambda: [0, 0, 0])
+for k, (rx, tx) in sf['last'].items():
+    m = k.split()[0]; f = sf['first'][k]
+    sys_d[m][0] += rx - f[0]; sys_d[m][1] += tx - f[1]; sys_d[m][2] += 1
+print(f"{'machine':10}{'taps':>5}{'tally sent':>14}{'sysfs rx':>14}{'tally recv':>14}{'sysfs tx':>14}  result")
+for mid, e in sorted(end.items(), key=lambda kv: kv[1]['name'] or ''):
+    s = start.get(mid, {})
+    ts = e['sent_bytes'] - s.get('sent_bytes', 0); tr = e['recv_bytes'] - s.get('recv_bytes', 0)
+    rx, tx, n = sys_d.get(mid, [0, 0, 0])
+    good = ts == rx and tr == tx; ok &= good
+    print(f"{e['name']:10}{n:>5}{ts:>14}{rx:>14}{tr:>14}{tx:>14}  {'PASS' if good else 'FAIL (diff %+d / %+d)' % (ts - rx, tr - tx)}")
+
+print("\n=== ledger ===")
+L = [json.loads(l) for l in open('/var/lib/tally/ledger.jsonl') if l.strip()]
+ats = [l['at'] for l in L if 'at' in l]
+dups = [a for a, c in collections.Counter(ats).items() if c > 1]
+print(f"  {len(L)} lines, {len(ats)} cluster events, duplicate positions: {dups or 'none'}"); ok &= not dups
+gaps = []
+by = collections.defaultdict(list)
+for l in L:
+    if l.get('source') == 'cluster': by[l['machine_id']].append(l)
+for mid, ls in by.items():
+    ls.sort(key=lambda l: l['at'])
+    for a, b in zip(ls, ls[1:]):
+        if b['from'] != a['to'] and b['ts'] >= t0 - 60: gaps.append((mid, a['at'], a['to'], b['at'], b['from']))
+print(f"  chain gaps (a 'from' that is not the previous 'to') in the soak: {gaps or 'none'}"); ok &= not gaps
+win = [l for l in L if t0 <= l['ts'] <= t1]
+kinds = collections.Counter((l['source'], l.get('to') or l.get('action')) for l in win)
+print("  lines in the window: " + ", ".join(f"{s}:{w} {n}" for (s, w), n in sorted(kinds.items())))
+print(f"\n  phases over the window, per machine (wall {wall:.3f} s):")
+print(f"  {'machine':10}{'running s':>12}{'hibernated s':>14}{'other s':>10}{'sum s':>12}  sum vs wall")
+for mid, m in sorted(inv.items(), key=lambda kv: kv[1]['name'] or ''):
+    p = m['phase_us']; r, h = p.get('running', 0), p.get('hibernated', 0); o = sum(p.values()) - r - h
+    tot = (r + h + o) / 1e6
+    covered = mid in start
+    good = abs(tot - wall) < 0.001 if covered else True
+    ok &= good
+    print(f"  {m['name']:10}{r/1e6:>12.3f}{h/1e6:>14.3f}{o/1e6:>10.3f}{tot:>12.3f}  {'equal' if good and covered else ('created in the window' if not covered else 'DIFFERS')}")
+
+print("\n=== tallyd itself ===")
+cpu = (c1 - c0) / hz
+n = len(end)
+print(f"  CPU {cpu:.2f} s over {wall:.0f} s = {cpu / wall * 100:.3f} % of one core, with {n} machines; RSS {rss / 1024:.1f} MiB")
+print("\nRESULT:", "ALL PASS" if ok else "SOME CHECKS FAILED")
+EOF
+rm -rf $TMP
+echo "written to $OUT"

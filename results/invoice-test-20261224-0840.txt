@@ -1,0 +1,31 @@
+inv-a=mch_cbf9ff0547f6fedde3a1 tap=virtax-xb46e3f8   inv-b=mch_42d15d3140960e3af86e at 10.64.0.6
+inv-a VMM pid 19033
+payload sent 5000000 B, inv-b received 5000000 B
+hibernated; tap gone. Last sysfs reading: rx(sent) 5038242 B, tx(received) 23018 B
+sleeping 45 s while hibernated
+
+################ tally invoice --machine inv-a
+Tally invoice  first record to 2026-12-24T08:41:44.775092Z
+Prices: demo prices, made up (DEMO)
+
+inv-a  mch_cbf9ff0547f6fedde3a1  (1 vCPU, 256 MiB)
+  running 18.347282 s   CPU used 2.101270 s   sent 5038242 B   received 23018 B
+  CPU used (vCPU threads)              2.101270 CPU-s  x   0.000050 =       0.000105 DEMO
+  memory while running                 4.586821 GiB-s  x   0.000004 =       0.000018 DEMO
+  sent                                 0.005038 GB     x   0.090000 =       0.000453 DEMO
+  received                             0.000023 GB     x   0.010000 =       0.000000 DEMO
+  machine total                                                               0.000577 DEMO
+
+TOTAL                                                                       0.000577 DEMO
+
+################ checks
+  cluster phase events for inv-a: stopped->running 08:40:39.561, running->hibernated 08:40:57.909
+  PASS  billed running µs == cluster running interval: invoice 18347282  expected 18347282
+        script clock: created 1798101637.246, hibernate asked 20.036 s later, done 20.757 s later; asleep 45 s; window ends 65.774 s after create
+        ledger: running 18.347282 s, hibernated 46.866058 s (not billed)
+  PASS  billed time excludes the 45 s asleep (X, not X+Y)
+  PASS  billed sent bytes == tap rx bytes (sysfs): invoice 5038242  expected 5038242
+  PASS  billed received bytes == tap tx bytes (sysfs): invoice 23018  expected 23018
+  PASS  CPU used 2101270 µs vs the vCPU thread's last schedstat read by this test 2104972 µs (diff -3702 µs; Tally reads once a second, this test 10 times)
+
+RESULT: ALL PASS

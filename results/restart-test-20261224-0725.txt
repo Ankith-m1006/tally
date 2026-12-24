@@ -1,0 +1,7 @@
+restart tallyd (links stay pinned)
+stop and detach (links gone), traffic while detached, then start
+tallyd: attached to virtax-x41cdfc2 (ifindex 56); before attach it had sent 0 B and received 0 B
+tallyd: attached to virtax-x43d8af3 (ifindex 17); before attach it had sent 6798122 B and received 32515708008 B
+tallyd: attached to virtax-xe9b7471 (ifindex 16); before attach it had sent 32564140389 B and received 348700908 B
+cm-a over the test: tally sent 32714302707 B, sysfs rx 200215984 B; tally recv 348726870 B, sysfs tx 33758 B
+RESULT: FAIL (diff 32514086723 / 348693112)

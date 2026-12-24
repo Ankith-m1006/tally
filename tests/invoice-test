@@ -1,0 +1,123 @@
+#!/usr/bin/env bash
+# invoice-test: a scripted scenario with known inputs, checked against `tally invoice`.
+#
+#   inv-a (1 vCPU, 256 MiB) is created, sends PAYLOAD bytes to inv-b over TCP,
+#   then is hibernated and left asleep for SLEEP_S seconds.
+#
+# Checks:
+#   1. billed running time == the running interval of inv-a in the cluster's own
+#      event stream (vx cluster events), to the microsecond, and it does not
+#      include the SLEEP_S asleep;
+#   2. billed sent/received bytes == the tap's own kernel counters (sysfs),
+#      sampled every 0.1 s until the tap disappeared at hibernate: the figure the
+#      milestone-1 accounting predicts (tally == sysfs, L2 frames without FCS).
+#
+# Needs root, a running tally.service, and ~/virtax with its API key (never printed).
+set -u
+PAYLOAD=${PAYLOAD:-5000000}
+SLEEP_S=${SLEEP_S:-45}
+RUN_S=${RUN_S:-20}
+cd /home/ankit/virtax
+export VIRTAX_API_KEY="$(cat .virtax-state/api-key)" VIRTAX_API=172.22.61.39
+vx() { timeout 240 ./vx "$@" 2>&1 | sed "s/$VIRTAX_API_KEY/[REDACTED]/g"; }
+id_of() { ./vx "$1" list --json | python3 -I -c "import sys,json;d=json.load(sys.stdin);d=next(v for v in d.values() if isinstance(v,list));m=[x for x in d if x.get('name')=='$2'];print(m[0]['id'] if m else '')"; }
+gx() { timeout "${T:-60}" ./vx machine exec "$1" -- sh -c "$2" 2>&1; }
+TMP=$(mktemp -d)
+
+NET=$(id_of network tally-net); [ -n "$NET" ] || { ./vx network create --name tally-net >/dev/null; NET=$(id_of network tally-net); }
+for n in inv-a inv-b; do
+  ./vx disk from-image docker.io/library/alpine:3.21 --name $n-disk >/dev/null
+  D=$(id_of disk $n-disk); ./vx disk wait $D >/dev/null
+done
+T_CREATE=$(date +%s.%N)
+for n in inv-a inv-b; do
+  ./vx machine create $(id_of disk $n-disk) --name $n --cpus 1 --memory 256M --net eth0=$NET -- sleep 7200 >/dev/null
+done
+A=$(id_of machine inv-a); B=$(id_of machine inv-b)
+./vx machine wait $A running >/dev/null 2>&1; ./vx machine wait $B running >/dev/null 2>&1
+BIP=$(./vx machine list --json | python3 -I -c "import sys,json;m=[m for m in json.load(sys.stdin)['machines'] if m['id']=='$B'][0];print([d for d in m['shape']['devices'] if d['kind']=='net'][0]['address'])")
+sleep 3
+TAP=$(python3 -I -c "import json;print(json.load(open('/var/lib/virtax/worker/held.json'))['$A']['taps'][0])")
+echo "inv-a=$A tap=$TAP   inv-b=$B at $BIP"
+
+VMM=$(grep -l "iff:\s*$TAP$" /proc/[0-9]*/fdinfo/* 2>/dev/null | head -1 | cut -d/ -f3)
+echo "inv-a VMM pid $VMM"
+# Sample inv-a's tap counters and its vCPU threads' schedstat every 0.1 s until each is gone.
+( while [ -e /proc/$VMM ]; do
+    c=0; for t in /proc/$VMM/task/*; do case "$(cat $t/comm 2>/dev/null)" in virtax-cpu*) n=$(cut -d" " -f1 $t/schedstat 2>/dev/null); c=$((c + ${n:-0} / 1000));; esac; done
+    [ $c -gt 0 ] && echo $c > $TMP/cpu; sleep 0.1; done ) &
+CPUS=$!
+( while [ -e /sys/class/net/$TAP ]; do
+    r=$(cat /sys/class/net/$TAP/statistics/rx_bytes 2>/dev/null) t=$(cat /sys/class/net/$TAP/statistics/tx_bytes 2>/dev/null)
+    [ -n "$r" ] && [ -n "$t" ] && echo "$r $t" > $TMP/last; sleep 0.1; done ) &
+SAMPLER=$!
+
+gx $B "rm -f /root/r; nohup sh -c 'nc -l -p 9000 | wc -c > /root/r' >/dev/null 2>&1 </dev/null & echo" >/dev/null
+sleep 1
+T=120 gx $A "head -c $PAYLOAD /dev/zero | nc -w 2 $BIP 9000" >/dev/null
+sleep 2; GOT=$(gx $B "cat /root/r" | tr -dc 0-9)
+echo "payload sent $PAYLOAD B, inv-b received $GOT B"
+
+# Let it run to about RUN_S seconds in all, then hibernate.
+NOW=$(date +%s.%N); LEFT=$(python3 -I -c "print(max(0, $RUN_S - ($NOW - $T_CREATE)))"); sleep $LEFT
+T_HIB=$(date +%s.%N)
+vx machine hibernate $A --wait >/dev/null
+T_HIBDONE=$(date +%s.%N)
+wait $SAMPLER; wait $CPUS
+SYS_CPU=$(cat $TMP/cpu)
+read SYS_RX SYS_TX < $TMP/last
+echo "hibernated; tap gone. Last sysfs reading: rx(sent) $SYS_RX B, tx(received) $SYS_TX B"
+echo "sleeping $SLEEP_S s while hibernated"; sleep $SLEEP_S
+T_END=$(date +%s.%N)
+sleep 2   # one more tallyd tick
+
+echo; echo "################ tally invoice --machine inv-a"
+tally invoice --machine inv-a
+tally invoice --machine inv-a --json > $TMP/inv.json
+
+# The cluster's own record of inv-a's running time, independent of Tally.
+./vx cluster events --json --after 0 --machine $A > $TMP/ev.jsonl 2>/dev/null &
+EVP=$!; sleep 4; kill $EVP 2>/dev/null; wait $EVP 2>/dev/null
+python3 -I - "$TMP/inv.json" "$TMP/ev.jsonl" "$SYS_RX" "$SYS_TX" "$SYS_CPU" "$T_CREATE" "$T_HIB" "$T_HIBDONE" "$T_END" "$SLEEP_S" <<'EOF'
+import json, sys
+from datetime import datetime, timezone
+inv, evf, rx, tx = json.load(open(sys.argv[1])), sys.argv[2], int(sys.argv[3]), int(sys.argv[4])
+sys_cpu = int(sys.argv[5])
+t_create, t_hib, t_hibdone, t_end, sleep_s = map(float, sys.argv[6:11])
+def us(s):  # RFC 3339 with ns -> whole µs, integers only, sub-µs rounded half up
+    d, frac = s.rstrip("Z").split(".")
+    base = int(datetime.strptime(d, "%Y-%m-%dT%H:%M:%S").replace(tzinfo=timezone.utc).timestamp())
+    ns = int(frac.ljust(9, "0"))
+    return base * 1_000_000 + (ns + 500) // 1000
+ev = [json.loads(l) for l in open(evf) if l.strip()]
+ph = [e for e in ev if e.get('what') == 'machine-phase']
+run_us, since = 0, None
+for e in ph:
+    if e['to'] == 'running': since = us(e['time'])
+    elif since is not None: run_us += us(e['time']) - since; since = None
+m = inv['machines'][0]
+ok = True
+def check(name, got, want):
+    global ok
+    good = got == want; ok &= good
+    print(f"  {'PASS' if good else 'FAIL'}  {name}: invoice {got}  expected {want}")
+print("\n################ checks")
+print("  cluster phase events for inv-a:", ", ".join(f"{e['from']}->{e['to']} {e['time'][11:23]}" for e in ph))
+check("billed running µs == cluster running interval", m['running_us'], run_us)
+print(f"        script clock: created {t_create:.3f}, hibernate asked {t_hib - t_create:.3f} s later, done {t_hibdone - t_create:.3f} s later; asleep {sleep_s:.0f} s; window ends {t_end - t_create:.3f} s after create")
+asleep = m['phase_us'].get('hibernated', 0)
+print(f"        ledger: running {m['running_us']/1e6:.6f} s, hibernated {asleep/1e6:.6f} s (not billed)")
+good = m['running_us'] < (t_hib - t_create + 5) * 1e6 and asleep >= sleep_s * 1e6
+ok &= good; print(f"  {'PASS' if good else 'FAIL'}  billed time excludes the {sleep_s:.0f} s asleep (X, not X+Y)")
+check("billed sent bytes == tap rx bytes (sysfs)", m['sent_bytes'], rx)
+check("billed received bytes == tap tx bytes (sysfs)", m['recv_bytes'], tx)
+d = m["cpu_used_us"] - sys_cpu
+good = m["cpu_used_us"] > 0 and abs(d) <= 100_000; ok &= good
+print(f"  {'PASS' if good else 'FAIL'}  CPU used {m['cpu_used_us']} µs vs the vCPU thread's last schedstat read by this test {sys_cpu} µs (diff {d:+d} µs; Tally reads once a second, this test 10 times)")
+print("\nRESULT:", "ALL PASS" if ok else "SOME FAILED")
+EOF
+
+if [ "${KEEP:-0}" != 1 ]; then
+  for M in $A $B; do ./vx machine stop $M >/dev/null 2>&1; ./vx machine wait $M stopped >/dev/null 2>&1; vx machine remove $M --disks all >/dev/null; done
+fi
+rm -rf $TMP

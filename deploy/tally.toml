@@ -14,3 +14,6 @@ api = "172.22.61.39"
 # `vx key create`, which the API allows only for a person signed in with vx login.
 api_key_file = "/home/ankit/virtax/.virtax-state/api-key"
 state_dir = "/var/lib/tally"
+# The dashboard: WSL forwards Windows localhost:7070 to this.
+dashboard = "127.0.0.1:7070"
+prices_file = "/etc/tally/prices.toml"

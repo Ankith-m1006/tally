@@ -1,0 +1,26 @@
+soak start 2026-12-24T07:00:18Z, duration 1860 s, tallyd pid 9241
+  t+   0 s  Windows free 975 MB  hibernated 6, running 6
+  t+  60 s  Windows free 666 MB  hibernated 8, running 4
+  t+ 120 s  Windows free 906 MB  hibernated 10, running 2
+  t+ 180 s  Windows free 1046 MB  hibernated 8, running 4
+  t+ 240 s  Windows free 1043 MB  hibernated 8, running 4
+  t+ 300 s  Windows free 1294 MB  hibernated 10, running 2
+  t+ 360 s  Windows free 1050 MB  hibernated 8, running 4
+  t+ 420 s  Windows free 1471 MB  hibernated 10, running 2
+  t+ 480 s  Windows free 1022 MB  hibernated 8, running 4
+  t+ 540 s  Windows free 1482 MB  hibernated 9, running 3
+  t+ 600 s  Windows free 980 MB  hibernated 8, running 4
+  t+ 660 s  Windows free 982 MB  hibernated 8, running 4
+  t+ 720 s  Windows free 1249 MB  hibernated 10, running 2
+  t+ 780 s  Windows free 912 MB  hibernated 8, running 4
+  t+ 840 s  Windows free 1034 MB  hibernated 10, running 2
+  t+ 900 s  Windows free 1020 MB  hibernated 8, running 4
+  t+ 960 s  Windows free 1045 MB  hibernated 8, running 4
+  t+1020 s  Windows free 1472 MB  hibernated 10, running 2
+  t+1080 s  Windows free 1037 MB  hibernated 8, running 4
+  t+1140 s  Windows free 1460 MB  hibernated 10, running 2
+  t+1200 s  Windows free 941 MB  hibernated 8, running 4
+  t+1260 s  Windows free 958 MB  hibernated 8, running 4
+  t+1320 s  Windows free 1086 MB  hibernated 10, running 2
+  t+1380 s  Windows free 956 MB  hibernated 8, running 4
+  t+1440 s  Windows free 1128 MB  hibernated 10, running 2

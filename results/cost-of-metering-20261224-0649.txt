@@ -1,0 +1,43 @@
+│ Waiting for the disk dsk_0f51f8f7b61648466eec…
+│ Waiting for the disk dsk_9b37b609a053426c3d0b…
+cost of metering, 2026-12-24T06:50:01Z, 6.18.71-virtax-wsl2, 8 host CPUs
+cm-a=mch_ec159c0897595cd99814  cm-b=mch_f14b06a4b665a289508e (10.64.0.4)  web=mch_0459758781d3e388c247 (10.64.0.2), each 1 vCPU / 256 MiB, all on tally-net
+    [tally attached: 6 tally links]
+round 1 tally=on  throughput 2776.4 MB/s  latency: requests 10000 p50 161.0 p90 249.4 p99 669.9 p999 2530.2 max 8651.8 mean 189.1 us reconnects 9
+    [tally detached: 0 tally links]
+round 1 tally=off  throughput 2068.9 MB/s  latency: requests 10000 p50 151.9 p90 224.4 p99 505.0 p999 1860.9 max 3277.5 mean 173.1 us reconnects 9
+    [tally detached: 0 tally links]
+round 2 tally=off  throughput 3295.1 MB/s  latency: requests 10000 p50 132.5 p90 175.8 p99 401.9 p999 1333.4 max 3142.2 mean 147.4 us reconnects 9
+    [tally attached: 6 tally links]
+round 2 tally=on  throughput 3258.9 MB/s  latency: requests 10000 p50 149.0 p90 224.2 p99 587.3 p999 1774.5 max 3056.1 mean 172.6 us reconnects 9
+    [tally attached: 6 tally links]
+round 3 tally=on  throughput 3549.8 MB/s  latency: requests 10000 p50 142.2 p90 211.7 p99 608.4 p999 1886.9 max 3660.0 mean 164.9 us reconnects 9
+    [tally detached: 0 tally links]
+round 3 tally=off  throughput 2678.2 MB/s  latency: requests 10000 p50 131.9 p90 175.5 p99 421.8 p999 1616.5 max 3492.2 mean 148.0 us reconnects 9
+    [tally detached: 0 tally links]
+round 4 tally=off  throughput 3473.3 MB/s  latency: requests 10000 p50 133.8 p90 179.6 p99 435.1 p999 1283.5 max 2838.8 mean 149.7 us reconnects 9
+    [tally attached: 6 tally links]
+round 4 tally=on  throughput 3347.6 MB/s  latency: requests 10000 p50 134.5 p90 180.8 p99 399.6 p999 1376.5 max 3007.5 mean 149.4 us reconnects 9
+    [tally attached: 6 tally links]
+round 5 tally=on  throughput 2871.8 MB/s  latency: requests 10000 p50 134.8 p90 180.1 p99 488.1 p999 1398.0 max 10222.6 mean 151.7 us reconnects 9
+    [tally detached: 0 tally links]
+round 5 tally=off  throughput 3001.2 MB/s  latency: requests 10000 p50 135.7 p90 198.0 p99 525.5 p999 1464.1 max 2748.9 mean 157.7 us reconnects 9
+
+BPF cost: one attached run with kernel.bpf_stats_enabled=1
+    [tally attached: 6 tally links]
+  (stats on) throughput 3269.2 MB/s, latency: requests 10000 p50 139.9 p90 201.7 p99 557.2 p999 1594.9 max 3768.3 mean 161.7 us reconnects 9
+  kernel.bpf_stats_enabled set back to 0
+
+=== cost of metering (median and p95 over 5 runs; p95 of 5 runs by nearest rank is the worst run) ===
+                                        attached      detached    change
+throughput MB/s median                    3258.9        3001.2    +8.59%
+throughput MB/s p5 (worst)                2776.4        2068.9   +34.20%
+latency p50 µs median                      142.2         133.8    +6.28%
+latency p50 µs p95                         161.0         151.9    +5.99%
+latency p99 µs median                      587.3         435.1   +34.98%
+latency p99 µs p95                         669.9         525.5   +27.48%
+
+BPF run time per packet (bpf_stats, the extra run):
+  tally_sent: 60411 runs, 7891796 ns, 130.6 ns per packet
+  tally_recv: 60411 runs, 3969063 ns, 65.7 ns per packet
+results in /home/ankit/tally/results/cost-of-metering-20261224-0649.txt

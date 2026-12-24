@@ -1,0 +1,12 @@
+# /etc/tally/prices.toml: DEMO PRICES. Made up for the demo; not real prices.
+label = "demo prices, made up"
+currency = "DEMO"
+# per CPU-second the vCPU threads actually used
+cpu_second_used = "0.000050"
+# per vCPU-second while the machine is running (0 = not charged)
+vcpu_second_running = "0"
+# per GiB of memory per second while running
+gib_memory_second_running = "0.000004"
+# per GB (10^9 bytes)
+gb_sent = "0.090000"
+gb_received = "0.010000"

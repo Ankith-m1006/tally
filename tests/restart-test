@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+# restart-test: Tally's per-machine totals stay equal to the tap's own counters
+# through a restart of tallyd (links kept) and through `tallyd detach` and a new
+# start (links gone, then made again on the same tap), with traffic before,
+# between and after each. Uses the running machines cm-a -> cm-b and rr.
+set -u
+cd /home/ankit/virtax
+export VIRTAX_API_KEY="$(cat .virtax-state/api-key)" VIRTAX_API=172.22.61.39
+id_of() { ./vx "$1" list --json | python3 -I -c "import sys,json;d=json.load(sys.stdin);d=next(v for v in d.values() if isinstance(v,list));m=[x for x in d if x.get('name')=='$2'];print(m[0]['id'] if m else '')"; }
+ip_of() { ./vx machine list --json | python3 -I -c "import sys,json;m=[m for m in json.load(sys.stdin)['machines'] if m['id']=='$1'][0];print([d for d in m['shape']['devices'] if d['kind']=='net'][0]['address'])"; }
+gx() { timeout "${T:-120}" ./vx machine exec "$1" -- sh -c "$2" 2>&1; }
+A=$(id_of machine cm-a); B=$(id_of machine cm-b); BIP=$(ip_of $B)
+TAP=$(python3 -I -c "import json;print(json.load(open('/var/lib/virtax/worker/held.json'))['$A']['taps'][0])")
+gx $A "killall rr 2>/dev/null; pkill -f 'rr tx' 2>/dev/null; true" >/dev/null
+gx $B "killall rr 2>/dev/null; nohup sh -c 'while :; do /root/rr rx 9100 >/dev/null; done' >/dev/null 2>&1 </dev/null & echo" >/dev/null
+send() { gx $A "/root/rr tx $BIP 9100 50000000" >/dev/null; sleep 1; }
+tally_row() { python3 -I -c "import json;m=[m for m in json.load(open('/run/tally/stats.json'))['machines'] if m['machine_id']=='$A'][0];print(m['sent_bytes'],m['recv_bytes'])"; }
+sysfs() { echo "$(cat /sys/class/net/$TAP/statistics/rx_bytes) $(cat /sys/class/net/$TAP/statistics/tx_bytes)"; }
+quiet() { sleep 3; }  # let the last frames land and tallyd write a line
+
+quiet; read t0s t0r <<<"$(tally_row)"; read s0s s0r <<<"$(sysfs)"
+send
+echo "restart tallyd (links stay pinned)"; systemctl restart tally; sleep 4
+send
+echo "stop and detach (links gone), traffic while detached, then start"; systemctl stop tally; tallyd detach 2>/dev/null
+send
+systemctl start tally; sleep 4
+send
+quiet; read t1s t1r <<<"$(tally_row)"; read s1s s1r <<<"$(sysfs)"
+journalctl -u tally -o cat --no-pager -n 30 | grep -E 'counted before|before attach' | tail -3
+ds=$((t1s - t0s)); dr=$((t1r - t0r)); xs=$((s1s - s0s)); xr=$((s1r - s0r))
+echo "cm-a over the test: tally sent $ds B, sysfs rx $xs B; tally recv $dr B, sysfs tx $xr B"
+if [ $ds = $xs ] && [ $dr = $xr ]; then echo "RESULT: PASS (equal through a restart and a detach/attach)"; else echo "RESULT: FAIL (diff $((ds - xs)) / $((dr - xr)))"; fi

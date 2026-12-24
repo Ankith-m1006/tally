@@ -16,6 +16,8 @@ mod config;
 mod cpu;
 mod ledger;
 mod vx;
+mod http;
+mod invoice;
 
 use anyhow::{bail, Context, Result};
 use aya::{
@@ -66,7 +68,8 @@ fn main() -> Result<()> {
             Ok(())
         }
         "detach" => detach(),
-        _ => bail!("usage: tallyd [run|attach|once|status|detach]"),
+        "invoice" => invoice_cmd(),
+        _ => bail!("usage: tallyd [run|attach|once|status|detach|invoice [--from T] [--to T] [--machine ID|NAME] [--json]]"),
     }
 }
 
@@ -382,8 +385,13 @@ struct Meter {
     /// Since when the machine has been up on its current tap.
     awake_since: Option<Instant>,
     hibernate_asked: bool,
+    /// After a refused hibernate, no new try before this (60 s, doubling to 15 min).
+    hib_not_before: Option<Instant>,
+    hib_failures: u32,
     /// What the live tap carried before Tally attached to it (part of live_net).
     live_seed: Net,
+    /// The live tap's name (with live_ifindex, to know the same tap again).
+    live_tap: String,
 }
 
 fn state_path(cfg: &config::Config) -> String {
@@ -412,12 +420,13 @@ fn save_meters(cfg: &config::Config, meters: &BTreeMap<String, Meter>) -> Result
             id.clone(),
             json!({
                 "net_done": net_json(m.net_done), "cpu_done": cpu_json(m.cpu_done),
-                "live_ifindex": m.live_ifindex, "live_net": net_json(m.live_net), "live_seed": net_json(m.live_seed),
+                "live_ifindex": m.live_ifindex, "live_tap": m.live_tap, "live_net": net_json(m.live_net), "live_seed": net_json(m.live_seed),
                 "live_pid": m.live_pid, "live_cpu": cpu_json(m.live_cpu),
             }),
         );
     }
     o.insert("_saved_at".into(), json!(ledger::now()));
+    o.insert("_instance".into(), json!(instance_start()));
     let p = state_path(cfg);
     let tmp = format!("{p}.tmp");
     fs::write(&tmp, Value::Object(o).to_string())?;
@@ -429,10 +438,21 @@ fn save_meters(cfg: &config::Config, meters: &BTreeMap<String, Meter>) -> Result
 /// keeps counting in the kernel, so it stays live; one whose pin is gone (the
 /// WSL instance restarted) is closed out with its last saved counts. The same
 /// for a VMM that is still running or gone.
-fn load_meters(cfg: &config::Config) -> BTreeMap<String, Meter> {
+///
+/// Also returns, per ifindex, what Tally had already counted on a tap that is
+/// still there but lost its links (`tallyd detach`, then a start, in the same
+/// instance). When Tally attaches to it again, only the traffic beyond that is
+/// new: without this, the tap's whole history was counted a second time.
+fn load_meters(cfg: &config::Config) -> (BTreeMap<String, Meter>, BTreeMap<u32, Net>) {
     let mut out = BTreeMap::new();
-    let Ok(s) = fs::read_to_string(state_path(cfg)) else { return out };
-    let Ok(Value::Object(o)) = serde_json::from_str::<Value>(&s) else { return out };
+    let mut prior = BTreeMap::new();
+    let Ok(s) = fs::read_to_string(state_path(cfg)) else { return (out, prior) };
+    let Ok(Value::Object(o)) = serde_json::from_str::<Value>(&s) else { return (out, prior) };
+    let same_instance = match (o.get("_instance").and_then(|v| v.as_f64()), instance_start()) {
+        (Some(a), Some(b)) => (a - b).abs() < 1.0,
+        _ => false,
+    };
+    let now_taps = taps();
     let pinned: BTreeSet<u32> = taps()
         .into_iter()
         .filter(|(t, i)| Path::new(&pin_path(t, *i, "sent")).exists())
@@ -448,9 +468,18 @@ fn load_meters(cfg: &config::Config) -> BTreeMap<String, Meter> {
         match live_if {
             Some(i) if pinned.contains(&i) => {
                 m.live_ifindex = Some(i);
+                m.live_tap = v["live_tap"].as_str().unwrap_or("").to_string();
                 m.live_seed = net_from(&v["live_seed"]);
             }
-            _ => m.net_done = m.net_done.plus(live_net),
+            _ => {
+                m.net_done = m.net_done.plus(live_net);
+                let tap = v["live_tap"].as_str().unwrap_or("");
+                if let Some(i) = live_if {
+                    if same_instance && !tap.is_empty() && now_taps.get(tap) == Some(&i) {
+                        prior.insert(i, live_net);
+                    }
+                }
+            }
         }
         let live_pid = v["live_pid"].as_u64().map(|x| x as u32);
         let live_cpu = cpu_from(&v["live_cpu"]);
@@ -460,7 +489,7 @@ fn load_meters(cfg: &config::Config) -> BTreeMap<String, Meter> {
         }
         out.insert(id, m);
     }
-    out
+    (out, prior)
 }
 
 // ---------------------------------------------------------------- the daemon
@@ -475,7 +504,7 @@ fn run() -> Result<()> {
         .ok()
         .and_then(|s| serde_json::from_str::<Value>(&s).ok())
         .and_then(|v| v["_saved_at"].as_f64());
-    let mut meters = load_meters(&cfg);
+    let (mut meters, mut prior) = load_meters(&cfg);
     let mut bpf = load()?;
     let nl = link_watch()?;
     let mut ledger = ledger::Ledger::open(&cfg.state_dir)?;
@@ -510,6 +539,9 @@ fn run() -> Result<()> {
     let mut dirty_taps = true;
     let tick = Duration::from_secs(1);
     let mut next = Instant::now();
+    let hist: http::History = Default::default();
+    http::serve(cfg.clone(), hist.clone());
+    let mut last_sample = Instant::now() - Duration::from_secs(60);
     let sel = cfg.sleep_label.split_once('=').map(|(k, v)| (k.to_string(), v.to_string()));
 
     loop {
@@ -526,7 +558,15 @@ fn run() -> Result<()> {
                 Ok((new, gone)) => {
                     let owners = if new.is_empty() { BTreeMap::new() } else { machines_by_tap() };
                     let idx_tap: BTreeMap<u32, String> = taps().into_iter().map(|(t, i)| (i, t)).collect();
-                    for s in new {
+                    for mut s in new {
+                        if let Some(p) = prior.remove(&s.ifindex) {
+                            eprintln!(
+                                "tallyd: ifindex {}: {} B sent and {} B received were counted before the links were lost",
+                                s.ifindex, p.sb, p.rb
+                            );
+                            s.sent = Counts { bytes: s.sent.bytes.saturating_sub(p.sb), packets: s.sent.packets.saturating_sub(p.sp) };
+                            s.recv = Counts { bytes: s.recv.bytes.saturating_sub(p.rb), packets: s.recv.packets.saturating_sub(p.rp) };
+                        }
                         if let Some(id) = idx_tap.get(&s.ifindex).and_then(|t| owners.get(t)) {
                             tap_owner.insert(s.ifindex, id.clone());
                         }
@@ -571,6 +611,8 @@ fn run() -> Result<()> {
                         mt.awake_since = None;
                     }
                     mt.hibernate_asked = false;
+                    mt.hib_failures = 0;
+                    mt.hib_not_before = None;
                 }
                 Ok(false) => {}
                 Err(e) => eprintln!("tallyd: ledger: {e:#}"),
@@ -584,6 +626,10 @@ fn run() -> Result<()> {
                     let _ = ledger.action(&id, "hibernate-failed", &format!("{e:#}"));
                     if let Some(m) = meters.get_mut(&id) {
                         m.hibernate_asked = false;
+                        m.hib_failures = m.hib_failures.saturating_add(1);
+                        let wait = Duration::from_secs((60u64 << (m.hib_failures - 1).min(4)).min(900));
+                        m.hib_not_before = Some(Instant::now() + wait);
+                        eprintln!("tallyd: next hibernate try for {id} in {} s", wait.as_secs());
                     }
                 }
             }
@@ -640,6 +686,10 @@ fn run() -> Result<()> {
                 m.awake_since = Some(Instant::now());
                 m.samples.clear();
             }
+            // Kept every tick, so a meter loaded from an older state file has it too.
+            if m.live_tap != tap {
+                m.live_tap = tap.clone();
+            }
             if let (Ok(s), Ok(r)) = (&sent, &recv) {
                 let (cs, cr) = (sum(s, idx), sum(r, idx));
                 m.live_net = m.live_seed.with(cs, cr);
@@ -653,7 +703,14 @@ fn run() -> Result<()> {
                 m.live_cpu = cpu::Cpu::default();
             }
             if let Some(c) = pid.and_then(cpu::read) {
-                m.live_cpu = c;
+                // Counters of one VMM never go down. At hibernate the vCPU threads
+                // exit just before the process, and a read then sees none of
+                // them: keep the highest reading of each.
+                m.live_cpu = cpu::Cpu {
+                    vmm_us: m.live_cpu.vmm_us.max(c.vmm_us),
+                    vcpu_us: m.live_cpu.vcpu_us.max(c.vcpu_us),
+                    vcpu_sched_us: m.live_cpu.vcpu_sched_us.max(c.vcpu_sched_us),
+                };
             }
             rows_tap.insert(id.clone(), (tap, idx, pid));
         }
@@ -700,7 +757,10 @@ fn run() -> Result<()> {
                     idle_secs = now_i.duration_since(t0.max(since)).as_secs_f64();
                 }
                 let quiet = m.samples.front().is_some_and(|(t, b)| now_i.duration_since(*t) >= idle_window && last - b <= cfg.idle_threshold_bytes);
-                if opted && quiet && phase == "running" && !m.hibernate_asked && now_i.duration_since(since) >= idle_window {
+                if opted && quiet && phase == "running" && !m.hibernate_asked
+                    && m.hib_not_before.map_or(true, |t| now_i >= t)
+                    && now_i.duration_since(since) >= idle_window
+                {
                     m.hibernate_asked = true;
                     let reason = format!("no more than {} bytes in {} s", cfg.idle_threshold_bytes, cfg.idle_after_secs);
                     eprintln!("tallyd: {id} is idle ({reason}): hibernating");
@@ -721,11 +781,32 @@ fn run() -> Result<()> {
                 "running_secs": (ledger.running_secs(&id, now_t) * 1000.0).round() / 1000.0,
                 "idle_secs": (idle_secs * 10.0).round() / 10.0,
                 "sleep_opt_in": opted,
+                "vcpus": info.map(|i| i.cpus), "memory_bytes": info.map(|i| i.memory),
                 "tap_sent_bytes": m.live_net.sb, "tap_recv_bytes": m.live_net.rb,
             }));
         }
-        let line = json!({ "time": now_t, "machines": rows }).to_string();
+        let stats = json!({ "time": now_t, "machines": rows });
+        let line = stats.to_string();
         println!("{line}");
+        {
+            let mut h = hist.lock().unwrap();
+            h.push_back(line.clone());
+            while h.len() > http::HISTORY_SECS {
+                h.pop_front();
+            }
+        }
+        if last_sample.elapsed() >= Duration::from_secs(10) {
+            last_sample = Instant::now();
+            use std::io::Write as _;
+            let r = fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(format!("{}/usage.jsonl", cfg.state_dir))
+                .and_then(|mut f| writeln!(f, "{}", invoice::sample_line(&stats)));
+            if let Err(e) = r {
+                eprintln!("tallyd: usage sample: {e}");
+            }
+        }
         let tmp = format!("{RUN_DIR}/stats.json.tmp");
         fs::write(&tmp, &line)?;
         fs::rename(&tmp, format!("{RUN_DIR}/stats.json"))?;
@@ -733,6 +814,38 @@ fn run() -> Result<()> {
             eprintln!("tallyd: save meters: {e:#}");
         }
     }
+}
+
+/// `tally invoice [--from T] [--to T] [--machine ID|NAME] [--json]`, from the
+/// daemon's live totals (/run/tally/stats.json) and the files it keeps.
+fn invoice_cmd() -> Result<()> {
+    let cfg = config::Config::load();
+    let args: Vec<String> = std::env::args().skip(2).collect();
+    let (mut w, mut only, mut as_json) = (invoice::Window { from: None, to: None }, None, false);
+    let mut i = 0;
+    while i < args.len() {
+        let val = || args.get(i + 1).cloned().context("a value is missing");
+        match args[i].as_str() {
+            "--from" => w.from = Some(invoice::parse_time(&val()?)?),
+            "--to" => w.to = Some(invoice::parse_time(&val()?)?),
+            "--machine" => only = Some(val()?),
+            "--json" => {
+                as_json = true;
+                i += 1;
+                continue;
+            }
+            a => bail!("unknown argument {a}"),
+        }
+        i += 2;
+    }
+    let stats: Value = serde_json::from_str(&fs::read_to_string(format!("{RUN_DIR}/stats.json")).context("no live stats: is tallyd running?")?)?;
+    let inv = invoice::build(&cfg, &stats, &w, only.as_deref())?;
+    if as_json {
+        println!("{inv}");
+    } else {
+        print!("{}", invoice::render(&inv));
+    }
+    Ok(())
 }
 
 /// When this Linux instance started (PID 1's start), in unix seconds. Under WSL

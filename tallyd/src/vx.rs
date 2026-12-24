@@ -19,6 +19,9 @@ pub struct MachineInfo {
     pub name: String,
     pub phase: String,
     pub labels: BTreeMap<String, String>,
+    /// From the machine's shape: vCPUs and memory in bytes.
+    pub cpus: u64,
+    pub memory: u64,
 }
 
 fn vx(cfg: &Config) -> Result<Command> {
@@ -55,6 +58,8 @@ pub fn list_machines(cfg: &Config) -> Result<Vec<MachineInfo>> {
                     .and_then(|l| l.as_object())
                     .map(|o| o.iter().map(|(k, v)| (k.clone(), v.as_str().unwrap_or("").to_string())).collect())
                     .unwrap_or_default(),
+                cpus: m.pointer("/shape/cpus").and_then(|x| x.as_u64()).unwrap_or(0),
+                memory: m.pointer("/shape/memory").and_then(|x| x.as_u64()).unwrap_or(0),
             })
         })
         .collect())

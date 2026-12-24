@@ -19,6 +19,9 @@ use std::{
 #[derive(Clone, Debug)]
 pub struct Change {
     pub ts: f64,
+    /// The same instant in whole unix µs, taken from the line's RFC 3339 text
+    /// (ns from the cluster, rounded half up), so durations are exact integers.
+    pub us: i64,
     pub to: String,
 }
 
@@ -55,7 +58,8 @@ impl Ledger {
             return;
         };
         let list = self.changes.entry(m.to_string()).or_default();
-        list.push(Change { ts, to: to.to_string() });
+        let us = v.get("time").and_then(|t| t.as_str()).and_then(parse_rfc3339_us).unwrap_or_else(|| to_us_int(ts));
+        list.push(Change { ts, us, to: to.to_string() });
         list.sort_by(|a, b| a.ts.total_cmp(&b.ts));
     }
 
@@ -115,6 +119,27 @@ impl Ledger {
         }
         total
     }
+
+    /// Whole microseconds spent in each phase between `from_us` and `to_us`
+    /// (unix µs). Phase change times are taken to the µs, so sums are exact
+    /// integers. Time before the machine's first ledger line is not counted.
+    pub fn phase_us(&self, machine: &str, from_us: i64, to_us: i64) -> BTreeMap<String, i64> {
+        let mut out = BTreeMap::new();
+        let Some(list) = self.changes.get(machine) else { return out };
+        for (i, c) in list.iter().enumerate() {
+            let start = c.us.max(from_us);
+            let end = list.get(i + 1).map_or(to_us, |n| n.us).min(to_us);
+            if end > start {
+                *out.entry(c.to.clone()).or_insert(0) += end - start;
+            }
+        }
+        out
+    }
+}
+
+/// Unix seconds (f64) to whole unix microseconds.
+pub fn to_us_int(ts: f64) -> i64 {
+    (ts * 1e6).round() as i64
 }
 
 pub fn now() -> f64 {
@@ -143,6 +168,23 @@ pub fn parse_rfc3339(s: &str) -> Option<f64> {
     Some((days_from_civil(y, mo, da) * 86400 + h * 3600 + mi * 60 + se) as f64 + frac)
 }
 
+/// RFC 3339 UTC text to whole unix µs, exactly: integer arithmetic on the digits,
+/// the sub-µs part rounded half up.
+pub fn parse_rfc3339_us(s: &str) -> Option<i64> {
+    let s = s.strip_suffix('Z')?;
+    let (date, time) = s.split_once('T')?;
+    let mut d = date.split('-').map(|x| x.parse::<i64>());
+    let (y, mo, da) = (d.next()?.ok()?, d.next()?.ok()?, d.next()?.ok()?);
+    let (hms, frac) = time.split_once('.').unwrap_or((time, ""));
+    let mut t = hms.split(':').map(|x| x.parse::<i64>());
+    let (h, mi, se) = (t.next()?.ok()?, t.next()?.ok()?, t.next()?.ok()?);
+    if frac.len() > 9 || !frac.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let ns: i64 = format!("{frac:0<9}").parse().ok()?;
+    Some((days_from_civil(y, mo, da) * 86400 + h * 3600 + mi * 60 + se) * 1_000_000 + (ns + 500) / 1000)
+}
+
 pub fn rfc3339(ts: f64) -> String {
     let secs = ts.floor() as i64;
     let (days, rem) = (secs.div_euclid(86400), secs.rem_euclid(86400));
@@ -168,14 +210,21 @@ mod tests {
         let t = parse_rfc3339("2026-12-24T06:05:20.689983115Z").unwrap();
         assert_eq!(rfc3339(t), "2026-12-24T06:05:20.689983Z");
         assert_eq!(parse_rfc3339("1970-01-01T00:00:00Z"), Some(0.0));
+        assert_eq!(parse_rfc3339_us("2026-12-24T06:42:52.744123500Z"), Some(1798094572744124));
+        assert_eq!(parse_rfc3339_us("2026-12-24T06:42:52.744123499Z"), Some(1798094572744123));
+        assert_eq!(parse_rfc3339_us("1970-01-01T00:00:01Z"), Some(1_000_000));
     }
     #[test]
     fn running_only_counts() {
         let mut l = Ledger { path: String::new(), last_at: None, changes: BTreeMap::new() };
         for (ts, to) in [(100.0, "running"), (160.0, "hibernated"), (200.0, "running"), (230.0, "stopped")] {
-            l.changes.entry("m".into()).or_default().push(Change { ts, to: to.into() });
+            l.changes.entry("m".into()).or_default().push(Change { ts, us: to_us_int(ts), to: to.into() });
         }
         assert_eq!(l.running_secs("m", 1000.0), 90.0);
         assert_eq!(l.running_secs("m", 180.0), 60.0);
+        let p = l.phase_us("m", 150_000_000, 1_000_000_000);
+        assert_eq!(p["running"], 40_000_000);
+        assert_eq!(p["hibernated"], 40_000_000);
+        assert_eq!(p["stopped"], 770_000_000);
     }
 }
