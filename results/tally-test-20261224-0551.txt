@@ -1,0 +1,95 @@
+# tally-test, 2026-12-24 05:51:40 UTC, kernel 6.18.71-virtax-wsl2, virtax 0.1.19
+A: mch_ef8413cb1ae886dea456 tap virtax-xba01046 ip 10.64.0.3
+B: mch_98665863891111fc3697 tap virtax-xa4da910 ip 10.64.0.2
+tallyd: attached to virtax-xa4da910 (ifindex 35)
+tallyd: attached to virtax-xba01046 (ifindex 36)
+tallyd: attached to 2 new tap(s)
+
+=== A -> B: payload 1024 bytes; receiver's app got 1024 bytes
+tap direction  tally bytes  sysfs bytes  diff tally pkts sysfs pkts  diff
+A   sent              1362         1362     0          5          5     0
+A   recv               206          206     0          3          3     0
+B   sent               206          206     0          3          3     0
+B   recv              1362         1362     0          5          5     0
+accounting: A sent 1362 L2 bytes in 5 frames for 1024 payload bytes -> 338 bytes of Ethernet/IP/TCP headers,
+            SYN and FIN (and any ARP); B received 1362 bytes. Return direction (B->A) is ACKs only.
+            frames can be GSO super-frames: one skb counted once, carrying many TCP segments.
+result: PASS (tally == sysfs on both taps)
+
+=== B -> A: payload 1024 bytes; receiver's app got 1024 bytes
+tap direction  tally bytes  sysfs bytes  diff tally pkts sysfs pkts  diff
+B   sent              1296         1296     0          4          4     0
+B   recv               272          272     0          4          4     0
+A   sent               272          272     0          4          4     0
+A   recv              1296         1296     0          4          4     0
+accounting: B sent 1296 L2 bytes in 4 frames for 1024 payload bytes -> 272 bytes of Ethernet/IP/TCP headers,
+            SYN and FIN (and any ARP); A received 1296 bytes. Return direction (A->B) is ACKs only.
+            frames can be GSO super-frames: one skb counted once, carrying many TCP segments.
+result: PASS (tally == sysfs on both taps)
+
+=== A -> B: payload 1048576 bytes; receiver's app got 1048576 bytes
+tap direction  tally bytes  sysfs bytes  diff tally pkts sysfs pkts  diff
+A   sent           1057164      1057164     0        130        130     0
+A   recv              6740         6740     0        102        102     0
+B   sent              6740         6740     0        102        102     0
+B   recv           1057164      1057164     0        130        130     0
+accounting: A sent 1057164 L2 bytes in 130 frames for 1048576 payload bytes -> 8588 bytes of Ethernet/IP/TCP headers,
+            SYN and FIN (and any ARP); B received 1057164 bytes. Return direction (B->A) is ACKs only.
+            frames can be GSO super-frames: one skb counted once, carrying many TCP segments.
+result: PASS (tally == sysfs on both taps)
+
+=== B -> A: payload 1048576 bytes; receiver's app got 1048576 bytes
+tap direction  tally bytes  sysfs bytes  diff tally pkts sysfs pkts  diff
+B   sent           1061454      1061454     0        195        195     0
+B   recv              8720         8720     0        132        132     0
+A   sent              8720         8720     0        132        132     0
+A   recv           1061454      1061454     0        195        195     0
+accounting: B sent 1061454 L2 bytes in 195 frames for 1048576 payload bytes -> 12878 bytes of Ethernet/IP/TCP headers,
+            SYN and FIN (and any ARP); A received 1061454 bytes. Return direction (A->B) is ACKs only.
+            frames can be GSO super-frames: one skb counted once, carrying many TCP segments.
+result: PASS (tally == sysfs on both taps)
+
+=== A -> B: payload 104857600 bytes; receiver's app got 104857600 bytes
+tap direction  tally bytes  sysfs bytes  diff tally pkts sysfs pkts  diff
+A   sent         106304460    106304460     0      21922      21922     0
+A   recv            690434       690434     0      10461      10461     0
+B   sent            690434       690434     0      10461      10461     0
+B   recv         106304460    106304460     0      21922      21922     0
+accounting: A sent 106304460 L2 bytes in 21922 frames for 104857600 payload bytes -> 1446860 bytes of Ethernet/IP/TCP headers,
+            SYN and FIN (and any ARP); B received 106304460 bytes. Return direction (B->A) is ACKs only.
+            frames can be GSO super-frames: one skb counted once, carrying many TCP segments.
+result: PASS (tally == sysfs on both taps)
+
+=== B -> A: payload 104857600 bytes; receiver's app got 104857600 bytes
+tap direction  tally bytes  sysfs bytes  diff tally pkts sysfs pkts  diff
+B   sent         106284198    106284198     0      21615      21615     0
+B   recv            697496       697496     0      10568      10568     0
+A   sent            697496       697496     0      10568      10568     0
+A   recv         106284198    106284198     0      21615      21615     0
+accounting: B sent 106284198 L2 bytes in 21615 frames for 104857600 payload bytes -> 1426598 bytes of Ethernet/IP/TCP headers,
+            SYN and FIN (and any ARP); A received 106284198 bytes. Return direction (A->B) is ACKs only.
+            frames can be GSO super-frames: one skb counted once, carrying many TCP segments.
+result: PASS (tally == sysfs on both taps)
+│ Waiting for the machine mch_ef8413cb1ae886dea456 to be stopped…
+Removed the machine mch_ef8413cb1ae886dea456.
+Removed its disks dsk_4695410a6e36a73880df.
+│ Waiting for the machine mch_98665863891111fc3697 to be stopped…
+Removed the machine mch_98665863891111fc3697.
+Removed its disks dsk_23a06423967875053a6a.
+Removed the network net_fb89fad5dca056eec815.
+
+tally-test: ALL PASS
+EXIT=0
+
+# bpftool net after the test
+tc:
+eth0(2) tcx/ingress to_the_ingress prog_id 822 link_id 129 
+virtax-net-tun(7) tcx/ingress from_other_hosts prog_id 830 link_id 135 
+virtax-net0(8) tcx/egress from_this_host prog_id 831 link_id 136 
+vx-ing(34) tcx/ingress from_the_ingress prog_id 823 link_id 130 
+
+# /sys/fs/bpf
+tally
+virtax-ingress
+virtax-net
+virtax-single-node

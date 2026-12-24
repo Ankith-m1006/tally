@@ -9,7 +9,8 @@
 # and shows how the L2 bytes Tally counts relate to the N payload bytes.
 #
 # Run as root. Never prints the virtax API key.
-# Env: SIZES (bytes, default "1024 1048576 104857600"), KEEP=1 keeps the machines,
+# Env: SIZES (bytes, default "1024 1048576 104857600"), KEEP=1 keeps the machines
+#      and Tally's links (otherwise both are removed at the end),
 #      VIRTAX_DIR (default /home/ankit/virtax), TALLYD (default ../target/release/tallyd).
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -104,6 +105,7 @@ done
 if [ "$KEEP" != 1 ]; then
   for m in "$MA" "$MB"; do ./vx machine stop "$m" >/dev/null; ./vx machine wait "$m" stopped >/dev/null; vx machine remove "$m" --disks all; done
   vx network remove "$NET"
+  "$TALLYD" detach
 fi
 echo; [ $FAIL = 0 ] && echo "tally-test: ALL PASS" || echo "tally-test: SOME FAILED"
 exit $FAIL
