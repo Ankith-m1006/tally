@@ -10,7 +10,8 @@
 #
 # Run as root. Never prints the virtax API key.
 # Env: SIZES (bytes, default "1024 1048576 104857600"), KEEP=1 keeps the machines
-#      and Tally's links (otherwise both are removed at the end),
+#      and Tally's links (otherwise both are removed at the end; tally-net is
+#      removed only if this run created it and no other machine is on it),
 #      VIRTAX_DIR (default /home/ankit/virtax), TALLYD (default ../target/release/tallyd).
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -28,7 +29,8 @@ gx() { timeout "${T:-60}" ./vx machine exec "$1" -- sh -c "$2" 2>&1; }
 
 # --- machines ---------------------------------------------------------------
 NET=$(id_of network tally-net)
-[ -n "$NET" ] || { ./vx network create --name tally-net >/dev/null; NET=$(id_of network tally-net); }
+NET_CREATED=0
+[ -n "$NET" ] || { ./vx network create --name tally-net >/dev/null; NET=$(id_of network tally-net); NET_CREATED=1; }
 machine() { # name -> id (created if missing)
   local m; m=$(id_of machine "$1")
   if [ -z "$m" ]; then
@@ -106,7 +108,13 @@ done
 
 if [ "$KEEP" != 1 ]; then
   for m in "$MA" "$MB"; do ./vx machine stop "$m" >/dev/null; ./vx machine wait "$m" stopped >/dev/null; vx machine remove "$m" --disks all; done
-  vx network remove "$NET"
+  # Remove tally-net only if this run created it and nothing else is on it now.
+  if [ "$NET_CREATED" = 1 ]; then
+    others=$(./vx machine list --json | python3 -I -c "import sys,json;d=json.load(sys.stdin);d=d if isinstance(d,list) else next((v for v in d.values() if isinstance(v,list)),[]);print(sum(1 for x in d if '$NET' in json.dumps(x)))")
+    if [ "${others:-1}" = 0 ]; then vx network remove "$NET"; else echo "tally-net kept: $others other machine(s) on it"; fi
+  else
+    echo "tally-net kept: it existed before this run"
+  fi
   [ $SERVICE = 1 ] || "$TALLYD" detach
 fi
 echo; [ $FAIL = 0 ] && echo "tally-test: ALL PASS" || echo "tally-test: SOME FAILED"

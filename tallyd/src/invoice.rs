@@ -277,7 +277,7 @@ pub fn render(inv: &Value) -> String {
                 l["amount"].as_str().unwrap_or("")
             );
         }
-        s += &format!("  {:<69} {:>14} {cur}\n", "machine total", m["total"].as_str().unwrap_or(""));
+        s += &format!("  {:<67} {:>14} {cur}\n", "machine total", m["total"].as_str().unwrap_or(""));
     }
     s += &format!("\nTOTAL {:>78} {cur}\n", inv["total"].as_str().unwrap_or(""));
     s

@@ -1,0 +1,33 @@
+│ Waiting for the disk dsk_721faf86dbb10b04aa70…
+│ Waiting for the disk dsk_2591bf0f258f52650dc1…
+inv-a=mch_d968722ae50011e7d638 tap=virtax-x7f64422   inv-b=mch_94af3563bfd1d4f0596a at 10.64.0.8
+inv-a VMM pid 66091
+payload sent 5000000 B, inv-b received 5000000 B
+hibernated; tap gone. Last sysfs reading: rx(sent) 5057382 B, tx(received) 31004 B
+sleeping 45 s while hibernated
+
+################ tally invoice --machine inv-a
+Tally invoice  2026-12-24T09:05:14.061180Z to 2026-12-25T06:55:02.653497Z
+Prices: demo prices, made up (DEMO)
+
+inv-a  mch_d968722ae50011e7d638  (1 vCPU, 256 MiB)
+  running 19.312373 s   CPU used 1.201201 s   sent 5057382 B   received 31004 B
+  CPU used (vCPU threads)              1.201201 CPU-s  x   0.000050 =       0.000060 DEMO
+  memory while running                 4.828093 GiB-s  x   0.000004 =       0.000019 DEMO
+  sent                                 0.005057 GB     x   0.090000 =       0.000455 DEMO
+  received                             0.000031 GB     x   0.010000 =       0.000000 DEMO
+  machine total                                                             0.000535 DEMO
+
+TOTAL                                                                       0.000535 DEMO
+
+################ checks
+  cluster phase events for inv-a: stopped->running 06:53:56.343, running->hibernated 06:54:15.655
+  PASS  billed running µs == cluster running interval: invoice 19312373  expected 19312373
+        script clock: created 1798181634.845, hibernate asked 20.031 s later, done 20.818 s later; asleep 45 s; window ends 65.835 s after create
+        ledger: running 19.312373 s, hibernated 46.997858 s (not billed)
+  PASS  billed time excludes the 45 s asleep (X, not X+Y)
+  PASS  billed sent bytes == tap rx bytes (sysfs): invoice 5057382  expected 5057382
+  PASS  billed received bytes == tap tx bytes (sysfs): invoice 31004  expected 31004
+  PASS  CPU used 1201201 µs vs the vCPU thread's last schedstat read by this test 1203099 µs (diff -1898 µs; Tally reads once a second, this test 10 times)
+
+RESULT: ALL PASS
